@@ -203,10 +203,17 @@ GPL-3.0-only
                 android:resource="@xml/gesture_data_path" />
         </provider>
 
-        <!-- On-device speech recognition service -->
+        <!-- On-device audio & dictation coordinator in Main IME process -->
         <service
             android:name="helium314.keyboard.latin.voice.VoiceInputService"
             android:exported="false" />
+
+        <!-- Isolated native Whisper inference worker isolating libwhisper.so & lmkd risk from LatinIME -->
+        <service
+            android:name="helium314.keyboard.latin.voice.WhisperWorkerService"
+            android:process=":voice"
+            android:exported="false"
+            android:stopWithTask="false" />
     </application>
 
     <queries>

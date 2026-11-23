@@ -21,32 +21,56 @@ class WhisperEngine {
 
         @Volatile
         private var isLibraryLoaded: Boolean = false
+        @Volatile
+        private var loadAttempted: Boolean = false
+        private val loadLock = Any()
 
         val primaryAbi: String = android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"
         val isArm64: Boolean = primaryAbi.contains("arm64")
         val isArmV7: Boolean = primaryAbi.contains("armeabi") || primaryAbi.contains("armv7")
 
-        init {
-            LogCatcher.i(TAG, "Initializing WhisperEngine (Architecture: $primaryAbi, 64-bit=$isArm64, 32-bit=$isArmV7)")
-            try {
-                System.loadLibrary("whisper")
-                isLibraryLoaded = true
-                LogCatcher.i(TAG, "Native whisper library (libwhisper.so) loaded successfully")
-                LogCatcher.markComponentActive(COMPONENT_NAME, "VoiceEngine", "Native Library Ready ($primaryAbi)")
-            } catch (e: UnsatisfiedLinkError) {
-                isLibraryLoaded = false
-                LogCatcher.w(TAG, "libwhisper.so not loaded (requires CI compilation): ${e.message}")
-            } catch (t: Throwable) {
-                isLibraryLoaded = false
-                LogCatcher.e(TAG, "Unexpected error loading libwhisper.so", t)
+        private fun logI(msg: String) {
+            try { android.util.Log.i(TAG, msg) } catch (_: Throwable) {}
+            LogCatcher.i(TAG, msg)
+        }
+
+        private fun logW(msg: String) {
+            try { android.util.Log.w(TAG, msg) } catch (_: Throwable) {}
+            LogCatcher.w(TAG, msg)
+        }
+
+        private fun logE(msg: String, t: Throwable? = null) {
+            try { android.util.Log.e(TAG, msg, t) } catch (_: Throwable) {}
+            LogCatcher.e(TAG, msg, t)
+        }
+
+        fun ensureNativeLoaded(): Boolean {
+            if (loadAttempted) return isLibraryLoaded
+            synchronized(loadLock) {
+                if (loadAttempted) return isLibraryLoaded
+                loadAttempted = true
+                logI("Initializing WhisperEngine (Architecture: $primaryAbi, 64-bit=$isArm64, 32-bit=$isArmV7)")
+                try {
+                    System.loadLibrary("whisper")
+                    isLibraryLoaded = true
+                    logI("Native whisper library (libwhisper.so) loaded successfully")
+                    LogCatcher.markComponentActive(COMPONENT_NAME, "VoiceEngine", "Native Library Ready ($primaryAbi)")
+                } catch (e: UnsatisfiedLinkError) {
+                    isLibraryLoaded = false
+                    logW("libwhisper.so not loaded (requires CI compilation): ${e.message}")
+                } catch (t: Throwable) {
+                    isLibraryLoaded = false
+                    logE("Unexpected error loading libwhisper.so", t)
+                }
+                return isLibraryLoaded
             }
         }
 
-        fun isNativeAvailable(): Boolean = isLibraryLoaded
+        fun isNativeAvailable(): Boolean = ensureNativeLoaded()
 
         /**
          * Checks whether the OS currently has enough free RAM headroom to safely load or run
-         * the given Whisper model in the single IME process without triggering an OOM spike.
+         * the given Whisper model without triggering an OS lmkd kill.
          * Returns null when safe, or a short non-PII reason string when memory is constrained.
          */
         fun checkMemoryHeadroom(context: Context, modelFile: File, requireModelOverhead: Boolean): String? {
@@ -56,13 +80,15 @@ class WhisperEngine {
             if (memInfo.lowMemory) {
                 return "Low system memory"
             }
-            if (requireModelOverhead) {
-                val modelBytes = modelFile.length().coerceAtLeast(0L)
-                val multiplier = if (isArmV7) 2.5 else 1.25
-                val required = (modelBytes * multiplier).toLong() + MIN_HEADROOM_BYTES
-                if (memInfo.availMem > 0L && memInfo.availMem < required) {
-                    return "Low memory (${memInfo.availMem / (1024 * 1024)}MB free)"
-                }
+            val modelBytes = modelFile.length().coerceAtLeast(0L)
+            val multiplier = if (requireModelOverhead) {
+                if (isArmV7) 2.5 else 1.25
+            } else {
+                if (isArmV7) 1.0 else 0.5
+            }
+            val required = (modelBytes * multiplier).toLong() + MIN_HEADROOM_BYTES
+            if (memInfo.availMem > 0L && memInfo.availMem < required) {
+                return "Low memory (${memInfo.availMem / (1024 * 1024)}MB free)"
             }
             return null
         }
@@ -96,17 +122,24 @@ class WhisperEngine {
 
     private var contextPtr: Long = 0L
 
+    @Volatile
+    var lastErrorDetail: String? = null
+        private set
+
     val isModelLoaded: Boolean
         get() = contextPtr != 0L
 
     @Synchronized
     fun loadModel(modelFile: File): Boolean {
+        lastErrorDetail = null
         if (!isLibraryLoaded) {
-            LogCatcher.w(TAG, "Cannot load model: native libwhisper.so is not available")
+            lastErrorDetail = "Native lib unavailable"
+            logW("Cannot load model: native libwhisper.so is not available")
             return false
         }
         if (!modelFile.exists() || modelFile.length() < 1024 * 1024) {
-            LogCatcher.e(TAG, "Model file does not exist or is invalid (<1MB)")
+            lastErrorDetail = "Invalid model file"
+            logE("Model file does not exist or is invalid (<1MB)")
             return false
         }
 
@@ -116,27 +149,29 @@ class WhisperEngine {
         }
 
         if (isArmV7 && modelFile.length() > 80 * 1024 * 1024) {
-            LogCatcher.w(TAG, "High memory risk on 32-bit ARM: Model size (${modelFile.length() / (1024 * 1024)}MB) > 80MB. Recommend ggml-tiny.en-q5_1.bin (~31MB) to prevent OOM.")
+            logW("High memory risk on 32-bit ARM: Model size (${modelFile.length() / (1024 * 1024)}MB) > 80MB. Recommend ggml-tiny.en-q5_1.bin (~31MB) to prevent OOM.")
         }
 
         return try {
             val startTime = System.currentTimeMillis()
-            LogCatcher.i(TAG, "Initializing Whisper context from file (size: ${modelFile.length()} bytes)")
+            logI("Initializing Whisper context from file (size: ${modelFile.length()} bytes)")
             val ptr = safeInitContext(modelFile.absolutePath)
             val elapsed = System.currentTimeMillis() - startTime
 
             if (ptr != 0L) {
                 contextPtr = ptr
-                LogCatcher.i(TAG, "Whisper context initialized successfully in ${elapsed}ms (ptr=$ptr)")
+                logI("Whisper context initialized successfully in ${elapsed}ms (ptr=$ptr)")
                 LogCatcher.markComponentActive(COMPONENT_NAME, "VoiceEngine", "Active (Context: $ptr)")
                 true
             } else {
-                LogCatcher.e(TAG, "Native initContext returned null pointer for model")
+                lastErrorDetail = "Null native context"
+                logE("Native initContext returned null pointer for model")
                 LogCatcher.markComponentActive(COMPONENT_NAME, "VoiceEngine", "Error: Null Context")
                 false
             }
         } catch (t: Throwable) {
-            LogCatcher.e(TAG, "Exception during native model initialization", t)
+            lastErrorDetail = t.javaClass.simpleName
+            logE("Exception during native model initialization", t)
             LogCatcher.markComponentActive(COMPONENT_NAME, "VoiceEngine", "Init Exception: ${t.javaClass.simpleName}")
             false
         }
@@ -150,8 +185,10 @@ class WhisperEngine {
         initialPrompt: String? = null,
         suppressAnnotations: Boolean = true
     ): String? {
+        lastErrorDetail = null
         if (contextPtr == 0L) {
-            LogCatcher.w(TAG, "transcribe called without active model context")
+            lastErrorDetail = "No active context"
+            logW("transcribe called without active model context")
             return null
         }
         if (audioSamples.isEmpty()) {
@@ -161,7 +198,7 @@ class WhisperEngine {
         return try {
             val durationSec = audioSamples.size / SAMPLE_RATE_HZ.toFloat()
             val modeStr = if (useBeamSearch) "BeamSearch(5)" else "Greedy"
-            LogCatcher.i(TAG, "Starting inference: ${audioSamples.size} samples (~${"%.2f".format(durationSec)}s, $numThreads threads, mode=$modeStr, prompt=${!initialPrompt.isNullOrEmpty()})")
+            logI("Starting inference: ${audioSamples.size} samples (~${"%.2f".format(durationSec)}s, $numThreads threads, mode=$modeStr, prompt=${!initialPrompt.isNullOrEmpty()})")
             LogCatcher.markComponentActive(COMPONENT_NAME, "VoiceEngine", "Transcribing (${"%.1f".format(durationSec)}s, $modeStr)")
 
             val startTime = System.currentTimeMillis()
@@ -169,18 +206,20 @@ class WhisperEngine {
             val elapsed = System.currentTimeMillis() - startTime
             val rtf = if (durationSec > 0f) elapsed / (durationSec * 1000f) else 0f
 
-            LogCatcher.i(TAG, "Inference completed in ${elapsed}ms (RTF: ${"%.2f".format(rtf)}x realtime)")
+            logI("Inference completed in ${elapsed}ms (RTF: ${"%.2f".format(rtf)}x realtime)")
             LogCatcher.markComponentActive(COMPONENT_NAME, "VoiceEngine", "Idle (Last inference: ${elapsed}ms, ${"%.2f".format(rtf)}x RTF)")
 
             if (rawResult != null) {
                 val cleaned = cleanWhisperOutput(rawResult, suppressAnnotations)
                 cleaned
             } else {
-                LogCatcher.w(TAG, "Native fullTranscribe returned null")
+                lastErrorDetail = "Native inference error"
+                logW("Native fullTranscribe returned null")
                 null
             }
         } catch (t: Throwable) {
-            LogCatcher.e(TAG, "Exception during native inference", t)
+            lastErrorDetail = "Engine stopped (${t.javaClass.simpleName})"
+            logE("Exception during native inference", t)
             LogCatcher.markComponentActive(COMPONENT_NAME, "VoiceEngine", "Inference Exception")
             null
         }
@@ -190,10 +229,10 @@ class WhisperEngine {
     fun release() {
         if (contextPtr != 0L) {
             try {
-                LogCatcher.i(TAG, "Releasing Whisper context (ptr=$contextPtr)")
+                logI("Releasing Whisper context (ptr=$contextPtr)")
                 safeFreeContext(contextPtr)
             } catch (t: Throwable) {
-                LogCatcher.e(TAG, "Exception releasing Whisper context", t)
+                logE("Exception releasing Whisper context", t)
             } finally {
                 contextPtr = 0L
                 LogCatcher.markComponentInactive(COMPONENT_NAME, "Released")
@@ -205,7 +244,7 @@ class WhisperEngine {
         return try {
             initContext(modelPath)
         } catch (e: UnsatisfiedLinkError) {
-            LogCatcher.i(TAG, "Delegating initContext to FUTO bridge: ${e.message}")
+            logI("Delegating initContext to FUTO bridge: ${e.message}")
             org.futo.voiceinput.whisper.WhisperEngine.initContext(modelPath)
         }
     }
@@ -214,7 +253,7 @@ class WhisperEngine {
         try {
             freeContext(ptr)
         } catch (e: UnsatisfiedLinkError) {
-            LogCatcher.i(TAG, "Delegating freeContext to FUTO bridge")
+            logI("Delegating freeContext to FUTO bridge")
             org.futo.voiceinput.whisper.WhisperEngine.freeContext(ptr)
         }
     }
@@ -229,7 +268,7 @@ class WhisperEngine {
         return try {
             fullTranscribe(contextPtr, numThreads, useBeamSearch, initialPrompt, audioData)
         } catch (e: UnsatisfiedLinkError) {
-            LogCatcher.i(TAG, "Delegating fullTranscribe to FUTO bridge")
+            logI("Delegating fullTranscribe to FUTO bridge")
             org.futo.voiceinput.whisper.WhisperEngine.fullTranscribe(
                 contextPtr, numThreads, useBeamSearch, initialPrompt, audioData
             )

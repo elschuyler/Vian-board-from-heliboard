@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.latin.voice
 
+import android.app.ActivityManager
 import android.app.Service
 import android.content.ComponentCallbacks2
+import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -22,20 +25,48 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Speech recognition service running in the Main IME Process.
- * Host for AudioRecordPipeline, speech segmentation, and on-device Whisper AI inference.
- * Captures microphone under the active IME window with logs flowing directly into LogCatcher.
+ * Speech coordinator service running in the Main IME Process.
+ * Hosts AudioRecordPipeline (keeping mic capture under the active IME window), EnergyVad,
+ * VoiceActionProcessor, and LogCatcher, while delegating Whisper model initialization and
+ * native inference to WhisperWorkerService in the isolated :voice process.
  */
 class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
 
     companion object {
         private const val TAG = "VoiceInputService"
         private const val COMPONENT_NAME = "VoiceInputService"
-        private const val IDLE_AUTO_SHUTDOWN_MS = 60_000L // 60 seconds of inactivity
+        private const val IDLE_AUTO_SHUTDOWN_MS = 60_000L
         private const val MIN_SPEECH_SAMPLES = 8_000 // 0.5 seconds at 16kHz
         private const val MAX_SPEECH_SAMPLES = 240_000 // 15 seconds at 16kHz (<1MB FloatArray)
         private const val MAX_INTERIM_SAMPLES = 48_000 // 3 seconds rolling preview window
         private const val INTERIM_INFERENCE_INTERVAL_MS = 1400L
+        private const val LOW_MEMORY_THRESHOLD_BYTES = 256L * 1024L * 1024L
+
+        internal fun isMemoryPressureTrimLevel(level: Int, isActiveSession: Boolean): Boolean {
+            if (level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) return false
+            val isActivePressure = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+            return if (isActiveSession) {
+                isActivePressure
+            } else {
+                isActivePressure || level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+            }
+        }
+
+        fun recommendedWorkerThreads(context: Context): Int {
+            val cpus = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+            val abi = Build.SUPPORTED_ABIS.firstOrNull() ?: ""
+            val is32BitArm = abi.contains("armeabi") || abi.contains("armv7")
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val memInfo = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(memInfo)
+            return if (is32BitArm || memInfo.lowMemory || (memInfo.availMem in 1L until LOW_MEMORY_THRESHOLD_BYTES)) {
+                minOf(2, cpus)
+            } else {
+                minOf(3, cpus)
+            }
+        }
     }
 
     private val serviceHandler = Handler(Looper.getMainLooper(), ::handleClientMessage)
@@ -46,11 +77,13 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
     @Volatile
     private var currentState = VoiceIpcProtocol.ServiceState.IDLE
 
-    private val whisperEngine = WhisperEngine()
-    private val inferenceExecutor = Executors.newSingleThreadExecutor()
+    private val dispatchExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "VianVoiceCoordinator").apply { isDaemon = true }
+    }
     private val isTranscribing = AtomicBoolean(false)
     private val pendingFinalCount = AtomicInteger(0)
     private val utteranceGeneration = AtomicLong(0L)
+    private val cancellationEpoch = AtomicLong(0L)
     private var lastInterimInferenceTime = 0L
     private var lastGainMultiplier: Int = 1
     @Volatile
@@ -60,10 +93,130 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
     private var audioSampleCount = 0
     private val bufferLock = Any()
 
+    private val workerListener = object : WhisperWorkerClient.Listener {
+        override fun onPrewarmResult(
+            requestId: Long,
+            success: Boolean,
+            elapsedMs: Long,
+            modelName: String?,
+            errorMessage: String?,
+            nativeAvailable: Boolean
+        ) {
+            if (errorMessage != null) {
+                LogCatcher.w(TAG, "Worker prewarm failed for ${modelName ?: "model"}: $errorMessage")
+                if (currentState == VoiceIpcProtocol.ServiceState.RECORDING) {
+                    pauseEngineOnFailure(errorMessage, releasePipeline = true, releaseModel = true)
+                }
+            } else if (success) {
+                LogCatcher.i(TAG, "Whisper worker pre-warmed ${modelName ?: "model"} in ${elapsedMs}ms")
+                LogCatcher.markComponentActive("WhisperEngine", "VoiceEngine", "Ready (:voice, ${elapsedMs}ms)")
+            } else if (!nativeAvailable) {
+                LogCatcher.w(TAG, "Whisper worker native library unavailable (raw audio mode)")
+            }
+        }
+
+        override fun onTranscribeResult(
+            requestId: Long,
+            generation: Long,
+            isFinal: Boolean,
+            rawText: String?,
+            elapsedMs: Long,
+            rtf: Float,
+            errorMessage: String?,
+            nativeAvailable: Boolean
+        ) {
+            if (dispatchExecutor.isShutdown) {
+                if (isFinal) {
+                    pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
+                    isTranscribing.set(false)
+                    notifyFinalizationComplete()
+                } else {
+                    isTranscribing.set(false)
+                }
+                return
+            }
+            dispatchExecutor.execute {
+                try {
+                    if (isFinal && elapsedMs > 0L) {
+                        LogCatcher.i(TAG, "Inference completed in ${elapsedMs}ms (RTF: ${"%.2f".format(rtf)}x realtime)")
+                    }
+                    if (errorMessage != null) {
+                        LogCatcher.w(TAG, "Worker inference error: $errorMessage")
+                        if (currentState == VoiceIpcProtocol.ServiceState.RECORDING || isFinal) {
+                            pauseEngineOnFailure(errorMessage, releasePipeline = true, releaseModel = true)
+                        }
+                        return@execute
+                    }
+                    if (isFinal) {
+                        if (!rawText.isNullOrBlank()) {
+                            val processedText = VoiceActionProcessor.processText(applicationContext, rawText)
+                            LogCatcher.i(TAG, "Transcription finalized: ${processedText.length} chars (sanitized)")
+                            notifyFinalTranscription(processedText)
+                        } else if (nativeAvailable) {
+                            LogCatcher.i(TAG, "Inference returned empty result (silence/noise)")
+                        } else {
+                            LogCatcher.i(TAG, "Whisper model not initialized (requires native lib); raw audio captured successfully")
+                        }
+                    } else {
+                        if (!rawText.isNullOrBlank() &&
+                            utteranceGeneration.get() == generation &&
+                            currentState == VoiceIpcProtocol.ServiceState.RECORDING
+                        ) {
+                            val processedText = VoiceActionProcessor.processText(applicationContext, rawText)
+                            notifyTranscriptionPreview(processedText)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    LogCatcher.e(TAG, "Exception handling worker result", t)
+                    pauseEngineOnFailure("Engine stopped (${t.javaClass.simpleName})", releasePipeline = true, releaseModel = true)
+                } finally {
+                    if (isFinal) {
+                        val remaining = pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
+                        if (remaining == 0) {
+                            isTranscribing.set(false)
+                        }
+                        notifyFinalizationComplete()
+                    } else if (pendingFinalCount.get() == 0) {
+                        isTranscribing.set(false)
+                    }
+                }
+            }
+        }
+
+        override fun onWorkerDied(reason: String) {
+            cancellationEpoch.incrementAndGet()
+            utteranceGeneration.incrementAndGet()
+            isTranscribing.set(false)
+            val hadPendingFinal = pendingFinalCount.getAndSet(0) > 0
+            if (hadPendingFinal) {
+                notifyFinalizationComplete()
+            }
+            if (currentState == VoiceIpcProtocol.ServiceState.RECORDING || currentState == VoiceIpcProtocol.ServiceState.PAUSED) {
+                pauseEngineOnFailure(reason, releasePipeline = true, releaseModel = false)
+            }
+        }
+    }
+
+    internal var workerClient: WhisperWorkerClient? = null
+
+    private fun getOrCreateWorkerClient(): WhisperWorkerClient {
+        return workerClient ?: WhisperWorkerClient(applicationContext, workerListener).also {
+            workerClient = it
+        }
+    }
+
     private val autoShutdownRunnable = Runnable {
+        if (currentState == VoiceIpcProtocol.ServiceState.RECORDING ||
+            isTranscribing.get() ||
+            pendingFinalCount.get() > 0
+        ) {
+            resetIdleTimeout()
+            return@Runnable
+        }
         LogCatcher.i(TAG, "Idle timeout reached (60s). Releasing audio pipeline and stopping service.")
         LogCatcher.markComponentInactive(COMPONENT_NAME, "Idle Auto-Shutdown (60s)")
         releaseAudioPipeline()
+        workerClient?.unbindAndRelease()
         stopSelf()
     }
 
@@ -84,89 +237,66 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        LogCatcher.i(TAG, "Client unbound from VoiceInputService - Immediate Zero-RAM eviction")
+        LogCatcher.i(TAG, "Client unbound from VoiceInputService - Releasing pipeline and :voice worker")
         LogCatcher.markComponentActive(COMPONENT_NAME, "IPC Service", "Client Unbound (Freeing Model)")
         clientMessenger = null
         pauseRecording(triggerFinalInference = false)
         releaseAudioPipeline()
-        releaseWhisperAsync()
+        workerClient?.unbindAndRelease()
         stopSelf()
         return false
     }
 
     private fun releaseWhisperAsync() {
-        if (!inferenceExecutor.isShutdown) {
-            try {
-                inferenceExecutor.execute {
-                    whisperEngine.release()
-                }
-            } catch (_: Throwable) {
-            }
-        }
+        workerClient?.unloadModel()
     }
 
     private fun prewarmModelAsync() {
-        if (whisperEngine.isModelLoaded || inferenceExecutor.isShutdown) return
+        if (dispatchExecutor.isShutdown) return
+        val client = getOrCreateWorkerClient()
+        client.ensureConnected()
         try {
-            inferenceExecutor.execute {
-                try {
-                    if (whisperEngine.isModelLoaded || currentState != VoiceIpcProtocol.ServiceState.RECORDING) return@execute
-                    val modelFile = VoiceModelManager.getActiveModelFile(applicationContext)
-                    if (!modelFile.exists() || modelFile.length() <= 1024 * 1024) return@execute
-                    val memIssue = WhisperEngine.checkMemoryHeadroom(applicationContext, modelFile, requireModelOverhead = true)
-                    if (memIssue != null) {
-                        pauseEngineOnFailure(memIssue, releasePipeline = true, releaseModel = true)
-                        return@execute
-                    }
-                    LogCatcher.i(TAG, "Pre-warming Whisper model: ${modelFile.name}")
-                    val loaded = whisperEngine.loadModel(modelFile)
-                    if (!loaded && WhisperEngine.isNativeAvailable()) {
-                        pauseEngineOnFailure("Model init failed", releasePipeline = true, releaseModel = true)
-                    }
-                } catch (t: Throwable) {
-                    LogCatcher.e(TAG, "Exception pre-warming Whisper model", t)
-                    pauseEngineOnFailure("Engine stopped (${t.javaClass.simpleName})", releasePipeline = true, releaseModel = true)
-                }
+            dispatchExecutor.execute {
+                if (currentState != VoiceIpcProtocol.ServiceState.RECORDING) return@execute
+                val modelFile = VoiceModelManager.getActiveModelFile(applicationContext)
+                if (!modelFile.exists() || modelFile.length() <= 1024 * 1024) return@execute
+                LogCatcher.i(TAG, "Requesting :voice worker prewarm: ${modelFile.name}")
+                client.prewarmModel(modelFile)
             }
         } catch (_: Throwable) {
         }
     }
 
-    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW || level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
-            LogCatcher.w(TAG, "Pausing voice & releasing Whisper model off-thread onTrimMemory (level=$level)")
-            if (currentState == VoiceIpcProtocol.ServiceState.RECORDING) {
-                pauseEngineOnFailure("Low memory", releasePipeline = false, releaseModel = true)
-            } else {
-                synchronized(bufferLock) {
-                    audioBuffer = null
-                    audioSampleCount = 0
-                }
-                releaseWhisperAsync()
+        val isActiveSession = currentState == VoiceIpcProtocol.ServiceState.RECORDING ||
+            isTranscribing.get() ||
+            pendingFinalCount.get() > 0
+        if (!isMemoryPressureTrimLevel(level, isActiveSession)) {
+            return
+        }
+        LogCatcher.w(TAG, "Pausing voice & trimming :voice worker onTrimMemory (level=$level)")
+        if (currentState == VoiceIpcProtocol.ServiceState.RECORDING) {
+            pauseEngineOnFailure("Low memory", releasePipeline = false, releaseModel = true)
+        } else {
+            synchronized(bufferLock) {
+                audioBuffer = null
+                audioSampleCount = 0
             }
+            workerClient?.unbindAndRelease()
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        cancellationEpoch.incrementAndGet()
         LogCatcher.i(TAG, "VoiceInputService onDestroy")
         LogCatcher.markComponentInactive(COMPONENT_NAME, "Destroyed")
         serviceHandler.removeCallbacksAndMessages(null)
         releaseAudioPipeline()
-        if (!inferenceExecutor.isShutdown) {
-            try {
-                inferenceExecutor.execute {
-                    try {
-                        whisperEngine.release()
-                    } finally {
-                        inferenceExecutor.shutdown()
-                    }
-                }
-            } catch (_: Throwable) {
-                inferenceExecutor.shutdown()
-            }
+        workerClient?.unbindAndRelease()
+        if (!dispatchExecutor.isShutdown) {
+            dispatchExecutor.shutdown()
         }
     }
 
@@ -201,8 +331,9 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
                 audioPipeline?.gainMultiplier = gain
             }
             VoiceIpcProtocol.CMD_FORCE_RELEASE -> {
+                cancellationEpoch.incrementAndGet()
                 releaseAudioPipeline()
-                releaseWhisperAsync()
+                workerClient?.unbindAndRelease()
                 stopSelf()
             }
         }
@@ -244,6 +375,7 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
         }
         if (success) {
             currentState = VoiceIpcProtocol.ServiceState.RECORDING
+            cancelIdleTimeout()
             notifyStateChanged(currentState)
             LogCatcher.markComponentActive(COMPONENT_NAME, "IPC Service", "Recording (Gain: ${gain}x)")
             prewarmModelAsync()
@@ -255,6 +387,7 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
     private fun pauseRecording(triggerFinalInference: Boolean = true) {
         currentState = VoiceIpcProtocol.ServiceState.PAUSED
         audioPipeline?.pause()
+        resetIdleTimeout()
         notifyStateChanged(currentState)
         LogCatcher.markComponentActive(COMPONENT_NAME, "IPC Service", "Paused")
         if (triggerFinalInference) {
@@ -277,6 +410,7 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
         }
         pipeline.resume()
         currentState = VoiceIpcProtocol.ServiceState.RECORDING
+        cancelIdleTimeout()
         notifyStateChanged(currentState)
         LogCatcher.markComponentActive(COMPONENT_NAME, "IPC Service", "Recording")
         prewarmModelAsync()
@@ -285,12 +419,14 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
     private fun stopRecording() {
         currentState = VoiceIpcProtocol.ServiceState.IDLE
         audioPipeline?.stop()
+        resetIdleTimeout()
         notifyStateChanged(currentState)
         LogCatcher.markComponentActive(COMPONENT_NAME, "IPC Service", "Idle (Processing Final Audio)")
         triggerInference(releaseBufferAfter = true)
     }
 
     private fun releaseAudioPipeline() {
+        cancellationEpoch.incrementAndGet()
         audioPipeline?.release()
         audioPipeline = null
         synchronized(bufferLock) {
@@ -302,9 +438,9 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
     }
 
     /**
-     * Stops audio & releases Whisper engine cleanly on any non-fatal exception, memory pressure,
-     * or hardware error inside the single IME process, placing the Voice modal in PAUSED state
-     * so the rest of the keyboard stays alive and the user can tap to retry.
+     * Stops audio & releases native Whisper worker cleanly on any non-fatal exception, memory pressure,
+     * hardware error, or :voice worker death, placing the Voice modal in PAUSED state so LatinIME
+     * stays alive and the user can tap to retry.
      */
     private fun pauseEngineOnFailure(
         reason: String,
@@ -312,11 +448,12 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
         releaseModel: Boolean = true
     ) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
+            cancellationEpoch.incrementAndGet()
             serviceHandler.post { pauseEngineOnFailure(reason, releasePipeline, releaseModel) }
             return
         }
+        cancellationEpoch.incrementAndGet()
         if (currentState == VoiceIpcProtocol.ServiceState.IDLE && clientMessenger == null) {
-            // Already closed/unbound — clean up silently without resurrecting PAUSED state
             if (releasePipeline) {
                 try {
                     audioPipeline?.release()
@@ -334,6 +471,7 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
             return
         }
         utteranceGeneration.incrementAndGet()
+        isTranscribing.set(false)
         currentState = VoiceIpcProtocol.ServiceState.PAUSED
         if (releasePipeline) {
             try {
@@ -356,13 +494,20 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
         }
         LogCatcher.w(TAG, "Voice engine paused cleanly after failure: $reason")
         LogCatcher.markComponentActive(COMPONENT_NAME, "IPC Service", "Paused ($reason)")
+        resetIdleTimeout()
         notifyErrorMessage(reason)
         notifyStateChanged(VoiceIpcProtocol.ServiceState.PAUSED)
     }
 
+    private fun cancelIdleTimeout() {
+        serviceHandler.removeCallbacks(autoShutdownRunnable)
+    }
+
     private fun resetIdleTimeout() {
         serviceHandler.removeCallbacks(autoShutdownRunnable)
-        serviceHandler.postDelayed(autoShutdownRunnable, IDLE_AUTO_SHUTDOWN_MS)
+        if (currentState != VoiceIpcProtocol.ServiceState.RECORDING) {
+            serviceHandler.postDelayed(autoShutdownRunnable, IDLE_AUTO_SHUTDOWN_MS)
+        }
     }
 
     private fun notifyStateChanged(state: VoiceIpcProtocol.ServiceState) {
@@ -380,11 +525,10 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
         val messenger = clientMessenger ?: return
         try {
             val msg = Message.obtain(null, VoiceIpcProtocol.EVENT_FINAL_TRANSCRIPTION)
-            val bundle = Bundle().apply {
+            msg.data = Bundle().apply {
                 putString(VoiceIpcProtocol.KEY_FINAL_TEXT, text)
                 putString(VoiceIpcProtocol.KEY_TRANSCRIPTION_TEXT, text)
             }
-            msg.data = bundle
             messenger.send(msg)
         } catch (e: RemoteException) {
             clientMessenger = null
@@ -395,10 +539,9 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
         val messenger = clientMessenger ?: return
         try {
             val msg = Message.obtain(null, VoiceIpcProtocol.EVENT_TRANSCRIPTION_PREVIEW)
-            val bundle = Bundle().apply {
+            msg.data = Bundle().apply {
                 putString(VoiceIpcProtocol.KEY_TRANSCRIPTION_TEXT, text)
             }
-            msg.data = bundle
             messenger.send(msg)
         } catch (e: RemoteException) {
             clientMessenger = null
@@ -409,10 +552,9 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
         val messenger = clientMessenger ?: return
         try {
             val msg = Message.obtain(null, VoiceIpcProtocol.EVENT_ERROR)
-            val bundle = Bundle().apply {
+            msg.data = Bundle().apply {
                 putString(VoiceIpcProtocol.KEY_ERROR_MESSAGE, message)
             }
-            msg.data = bundle
             messenger.send(msg)
         } catch (e: RemoteException) {
             clientMessenger = null
@@ -449,77 +591,55 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
             return
         }
 
-        if (inferenceExecutor.isShutdown) return
+        if (dispatchExecutor.isShutdown) return
         lastInterimInferenceTime = now
-        inferenceExecutor.execute {
-            if (pendingFinalCount.get() > 0 || utteranceGeneration.get() != gen || currentState != VoiceIpcProtocol.ServiceState.RECORDING) {
-                return@execute
-            }
-            isTranscribing.set(true)
-            try {
+        val client = getOrCreateWorkerClient()
+        try {
+            dispatchExecutor.execute {
+                if (pendingFinalCount.get() > 0 ||
+                    utteranceGeneration.get() != gen ||
+                    currentState != VoiceIpcProtocol.ServiceState.RECORDING
+                ) {
+                    return@execute
+                }
                 val modelFile = VoiceModelManager.getActiveModelFile(applicationContext)
-                if (!whisperEngine.isModelLoaded) {
-                    if (!modelFile.exists() || modelFile.length() <= 1024 * 1024) {
-                        return@execute
-                    }
-                    val memIssue = WhisperEngine.checkMemoryHeadroom(applicationContext, modelFile, requireModelOverhead = true)
-                    if (memIssue != null) {
-                        pauseEngineOnFailure(memIssue, releasePipeline = true, releaseModel = true)
-                        return@execute
-                    }
-                    if (!whisperEngine.loadModel(modelFile) && WhisperEngine.isNativeAvailable()) {
-                        pauseEngineOnFailure("Model init failed", releasePipeline = true, releaseModel = true)
-                        return@execute
-                    }
-                } else {
-                    val memIssue = WhisperEngine.checkMemoryHeadroom(applicationContext, modelFile, requireModelOverhead = false)
-                    if (memIssue != null) {
-                        pauseEngineOnFailure(memIssue, releasePipeline = true, releaseModel = true)
-                        return@execute
-                    }
-                }
-
-                if (pendingFinalCount.get() > 0 || utteranceGeneration.get() != gen || currentState != VoiceIpcProtocol.ServiceState.RECORDING) {
+                if (!modelFile.exists() || modelFile.length() <= 1024 * 1024) {
                     return@execute
                 }
-
-                val prefs = applicationContext.prefs()
-                val suppressAnnotations = prefs.getBoolean(Settings.PREF_VOICE_SUPPRESS_ANNOTATIONS, true)
-
-                // Fast greedy rolling preview over <=3s window
-                val rawResult = whisperEngine.transcribe(
-                    audioSamples = samples,
-                    numThreads = minOf(2, WhisperEngine.recommendedThreads(applicationContext)),
-                    useBeamSearch = false,
-                    initialPrompt = null,
-                    suppressAnnotations = suppressAnnotations
-                )
-                if (rawResult == null && whisperEngine.isModelLoaded) {
-                    pauseEngineOnFailure("Engine stopped", releasePipeline = true, releaseModel = true)
-                    return@execute
+                isTranscribing.set(true)
+                try {
+                    val suppressAnnotations = applicationContext.prefs().getBoolean(
+                        Settings.PREF_VOICE_SUPPRESS_ANNOTATIONS,
+                        Defaults.PREF_VOICE_SUPPRESS_ANNOTATIONS
+                    )
+                    client.transcribe(
+                        generation = gen,
+                        isFinal = false,
+                        modelFile = modelFile,
+                        samples = samples,
+                        numThreads = minOf(2, recommendedWorkerThreads(applicationContext)),
+                        useBeamSearch = false,
+                        initialPrompt = null,
+                        suppressAnnotations = suppressAnnotations
+                    )
+                } catch (t: Throwable) {
+                    isTranscribing.set(false)
+                    LogCatcher.e(TAG, "Failed dispatching preview to :voice worker", t)
+                    pauseEngineOnFailure("Engine stopped (${t.javaClass.simpleName})", releasePipeline = true, releaseModel = true)
                 }
-                if (!rawResult.isNullOrBlank() && utteranceGeneration.get() == gen && currentState == VoiceIpcProtocol.ServiceState.RECORDING) {
-                    val processedText = VoiceActionProcessor.processText(applicationContext, rawResult)
-                    notifyTranscriptionPreview(processedText)
-                }
-            } catch (t: Throwable) {
-                LogCatcher.e(TAG, "Exception during preview inference", t)
-                pauseEngineOnFailure("Engine stopped (${t.javaClass.simpleName})", releasePipeline = true, releaseModel = true)
-            } finally {
-                isTranscribing.set(false)
             }
+        } catch (_: Throwable) {
         }
     }
 
     private fun triggerInference(releaseBufferAfter: Boolean = false) {
         lastInterimInferenceTime = 0L
-        utteranceGeneration.incrementAndGet()
+        val gen = utteranceGeneration.incrementAndGet()
         val samples: FloatArray
         try {
             synchronized(bufferLock) {
                 val buf = audioBuffer
                 if (buf == null || audioSampleCount < MIN_SPEECH_SAMPLES) {
-                    // Ignore audio clips shorter than 0.5s to avoid transcribing clicks
                     audioSampleCount = 0
                     if (releaseBufferAfter) {
                         audioBuffer = null
@@ -539,51 +659,38 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
             return
         }
 
-        if (inferenceExecutor.isShutdown) {
+        if (dispatchExecutor.isShutdown) {
             notifyFinalizationComplete()
             return
         }
+        val cancelEpoch = cancellationEpoch.get()
         pendingFinalCount.incrementAndGet()
+        val client = getOrCreateWorkerClient()
         try {
-            inferenceExecutor.execute {
+            dispatchExecutor.execute {
+                if (cancellationEpoch.get() != cancelEpoch) {
+                    val remaining = pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
+                    if (remaining == 0) {
+                        isTranscribing.set(false)
+                    }
+                    notifyFinalizationComplete()
+                    return@execute
+                }
+                val modelFile = VoiceModelManager.getActiveModelFile(applicationContext)
+                if (!modelFile.exists() || modelFile.length() <= 1024 * 1024) {
+                    LogCatcher.i(TAG, "Raw audio captured (${samples.size} samples); no Whisper model loaded")
+                    pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
+                    notifyFinalizationComplete()
+                    return@execute
+                }
+
                 isTranscribing.set(true)
                 try {
-                    val modelFile = VoiceModelManager.getActiveModelFile(applicationContext)
-                    if (!whisperEngine.isModelLoaded) {
-                        if (modelFile.exists() && modelFile.length() > 1024 * 1024) {
-                            val memIssue = WhisperEngine.checkMemoryHeadroom(applicationContext, modelFile, requireModelOverhead = true)
-                            if (memIssue != null) {
-                                pauseEngineOnFailure(memIssue, releasePipeline = true, releaseModel = true)
-                                return@execute
-                            }
-                            LogCatcher.i(TAG, "Loading Whisper model into native runtime: ${modelFile.name}")
-                            val loaded = whisperEngine.loadModel(modelFile)
-                            if (!loaded) {
-                                if (WhisperEngine.isNativeAvailable()) {
-                                    pauseEngineOnFailure("Model init failed", releasePipeline = true, releaseModel = true)
-                                } else {
-                                    LogCatcher.w(TAG, "Whisper model not initialized (requires native lib); raw audio captured successfully")
-                                }
-                                return@execute
-                            }
-                        } else {
-                            LogCatcher.i(TAG, "Raw audio captured (${samples.size} samples); no Whisper model loaded")
-                            return@execute
-                        }
-                    } else {
-                        val memIssue = WhisperEngine.checkMemoryHeadroom(applicationContext, modelFile, requireModelOverhead = false)
-                        if (memIssue != null) {
-                            pauseEngineOnFailure(memIssue, releasePipeline = true, releaseModel = true)
-                            return@execute
-                        }
-                    }
-
                     val prefs = applicationContext.prefs()
                     val suppressAnnotations = prefs.getBoolean(Settings.PREF_VOICE_SUPPRESS_ANNOTATIONS, Defaults.PREF_VOICE_SUPPRESS_ANNOTATIONS)
                     val useBeamSearch = prefs.getBoolean(Settings.PREF_VOICE_USE_BEAM_SEARCH, Defaults.PREF_VOICE_USE_BEAM_SEARCH)
                     val verboseMode = prefs.getBoolean(Settings.PREF_VOICE_VERBOSE_MODE, Defaults.PREF_VOICE_VERBOSE_MODE)
 
-                    // Prompt-based vocabulary boosting from custom replacements
                     val vocabList = VoiceReplacementDao.getInstance(applicationContext).getAll()
                     val initialPrompt = if (vocabList.isNotEmpty()) {
                         vocabList.map { it.replacementWord }.distinct().take(30).joinToString(", ")
@@ -592,36 +699,29 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
                     if (verboseMode) {
                         LogCatcher.i(TAG, "Inference telemetry: samples=${samples.size}, durationMs=${samples.size * 1000 / 16000}, beamSearch=$useBeamSearch, suppressAnnotations=$suppressAnnotations, promptVocabCount=${vocabList.size}")
                     }
+                    LogCatcher.i(TAG, "Dispatching ${samples.size} samples to :voice worker (gen=$gen)")
 
-                    val rawResult = whisperEngine.transcribe(
-                        audioSamples = samples,
-                        numThreads = WhisperEngine.recommendedThreads(applicationContext),
+                    client.transcribe(
+                        generation = gen,
+                        isFinal = true,
+                        modelFile = modelFile,
+                        samples = samples,
+                        numThreads = recommendedWorkerThreads(applicationContext),
                         useBeamSearch = useBeamSearch,
                         initialPrompt = initialPrompt,
                         suppressAnnotations = suppressAnnotations
                     )
-                    if (rawResult == null && whisperEngine.isModelLoaded) {
-                        pauseEngineOnFailure("Engine stopped", releasePipeline = true, releaseModel = true)
-                        return@execute
-                    }
-                    if (!rawResult.isNullOrBlank()) {
-                        val processedText = VoiceActionProcessor.processText(applicationContext, rawResult)
-                        LogCatcher.i(TAG, "Transcription finalized: ${processedText.length} chars (sanitized)")
-                        notifyFinalTranscription(processedText)
-                    } else {
-                        LogCatcher.i(TAG, "Inference returned empty result (silence/noise)")
-                    }
                 } catch (t: Throwable) {
-                    LogCatcher.e(TAG, "Exception during inference processing", t)
-                    pauseEngineOnFailure("Engine stopped (${t.javaClass.simpleName})", releasePipeline = true, releaseModel = true)
-                } finally {
                     isTranscribing.set(false)
-                    pendingFinalCount.decrementAndGet()
+                    pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
                     notifyFinalizationComplete()
+                    LogCatcher.e(TAG, "Failed dispatching final inference to :voice worker", t)
+                    pauseEngineOnFailure("Engine stopped (${t.javaClass.simpleName})", releasePipeline = true, releaseModel = true)
                 }
             }
         } catch (t: Throwable) {
-            pendingFinalCount.decrementAndGet()
+            pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
+            notifyFinalizationComplete()
             LogCatcher.e(TAG, "Failed to enqueue final inference", t)
             pauseEngineOnFailure("Engine stopped", releasePipeline = true, releaseModel = true)
         }
@@ -633,10 +733,9 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
         val messenger = clientMessenger ?: return
         try {
             val msg = Message.obtain(null, VoiceIpcProtocol.EVENT_RMS_UPDATE)
-            val bundle = Bundle().apply {
+            msg.data = Bundle().apply {
                 putFloat(VoiceIpcProtocol.KEY_RMS, rms)
             }
-            msg.data = bundle
             messenger.send(msg)
         } catch (e: RemoteException) {
             clientMessenger = null
@@ -654,7 +753,6 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
         }
 
         if (!isSpeaking && currentState == VoiceIpcProtocol.ServiceState.RECORDING) {
-            // Trailing pause detected by EnergyVad! Process speech chunk
             LogCatcher.i(TAG, "Speech pause detected by VAD, triggering final chunk inference")
             triggerInference()
         }

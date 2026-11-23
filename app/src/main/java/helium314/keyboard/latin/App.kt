@@ -20,6 +20,12 @@ import kotlinx.coroutines.launch
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
+        app = this
+        appInstance = this
+        if (isVoiceWorkerProcess(this)) {
+            android.util.Log.i("App", "Initialized lightweight :voice worker process")
+            return
+        }
         helium314.keyboard.latin.utils.LogCatcher.init(this)
         DebugFlags.init(this)
         FoldableUtils.init(this)
@@ -52,8 +58,6 @@ class App : Application() {
         if (BuildConfig.DEBUG) // do this on every debug apk start because we may work on adding a new toolbar key
             upgradeToolbarPrefs(prefs())
         transferOldPinnedClips(this) // todo: remove in a few months, maybe end 2026
-        app = this
-        appInstance = this
         Defaults.initDynamicDefaults(this)
     }
 
@@ -66,6 +70,36 @@ class App : Application() {
             val application = app
             app = null
             return application
+        }
+
+        @JvmStatic
+        fun currentProcessName(context: android.content.Context): String? {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val name = getProcessName()
+                if (!name.isNullOrBlank()) return name
+            }
+            return runCatching {
+                java.io.File("/proc/self/cmdline").readText()
+                    .substringBefore('\u0000')
+                    .trim()
+                    .takeIf { it.isNotEmpty() }
+            }.getOrNull() ?: runCatching {
+                val pid = android.os.Process.myPid()
+                val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                am?.runningAppProcesses?.firstOrNull { it.pid == pid }?.processName
+            }.getOrNull()
+        }
+
+        @JvmStatic
+        fun isVoiceWorkerProcess(context: android.content.Context): Boolean {
+            return isVoiceWorkerProcessName(currentProcessName(context), context.packageName)
+        }
+
+        @JvmStatic
+        internal fun isVoiceWorkerProcessName(processName: String?, packageName: String? = null): Boolean {
+            if (processName.isNullOrBlank()) return false
+            if (!packageName.isNullOrBlank() && processName == "$packageName:voice") return true
+            return processName.endsWith(":voice")
         }
     }
 }

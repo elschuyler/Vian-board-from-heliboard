@@ -63,6 +63,7 @@ object LogCatcher {
     private val VOICE_ENGINE_BREADCRUMB_TAGS = setOf(
         "VoiceInputService",
         "WhisperEngine",
+        "WhisperWorkerClient",
         "AudioRecordPipeline",
         "VoiceInputView",
         "VoiceInputConnection",

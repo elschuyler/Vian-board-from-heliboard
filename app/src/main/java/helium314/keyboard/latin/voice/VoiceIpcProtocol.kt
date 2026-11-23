@@ -38,4 +38,34 @@ object VoiceIpcProtocol {
         PAUSED,
         ERROR
     }
+
+    // Main <-> :voice Worker Service Commands
+    const val WORKER_CMD_REGISTER = 201
+    const val WORKER_CMD_PREWARM = 202
+    const val WORKER_CMD_TRANSCRIBE = 203
+    const val WORKER_CMD_UNLOAD = 204
+
+    // :voice Worker Service -> Main Events
+    const val WORKER_EVENT_PREWARM_RESULT = 301
+    const val WORKER_EVENT_TRANSCRIBE_RESULT = 302
+
+    // Worker Bundle Data Keys
+    const val KEY_REQUEST_ID = "key_request_id"
+    const val KEY_GENERATION = "key_generation"
+    const val KEY_IS_FINAL = "key_is_final"
+    const val KEY_MODEL_PATH = "key_model_path"
+    const val KEY_NUM_THREADS = "key_num_threads"
+    const val KEY_USE_BEAM_SEARCH = "key_use_beam_search"
+    const val KEY_INITIAL_PROMPT = "key_initial_prompt"
+    const val KEY_SUPPRESS_ANNOTATIONS = "key_suppress_annotations"
+    const val KEY_SAMPLE_COUNT = "key_sample_count"
+    const val KEY_TRANSPORT_MODE = "key_transport_mode"
+    const val KEY_SHARED_MEMORY = "key_shared_memory"
+    const val KEY_PIPE_FD = "key_pipe_fd"
+    const val KEY_RAW_TEXT = "key_raw_text"
+    const val KEY_ELAPSED_MS = "key_elapsed_ms"
+    const val KEY_RTF = "key_rtf"
+    const val KEY_SUCCESS = "key_success"
+    const val KEY_NATIVE_AVAILABLE = "key_native_available"
+    const val KEY_MODEL_NAME = "key_model_name"
 }

@@ -139,7 +139,16 @@ class VoiceActionsTest {
         dao.addOrUpdate("s k p", "skp", isWholeWord = true)
         val input = "Row one, next line. Repeat open bracket s, k, p, two times close bracket."
         val output = VoiceActionProcessor.processText(context, input)
-        assertEquals("Row 1\nRepeat (skp, 2x).", output)
+        assertEquals("Row 1\nRepeat (skp, 2x)", output)
+    }
+
+    @Test
+    fun `open and close bracket strip unwanted full stops while preserving sentence before open and spacing after close`() {
+        assertEquals("(hello", VoiceActionProcessor.processText(context, "Open bracket. hello"))
+        assertEquals("First. (second)", VoiceActionProcessor.processText(context, "First. Open bracket. second. close bracket."))
+        assertEquals("(hello) Next word", VoiceActionProcessor.processText(context, "open bracket. hello close bracket. Next word"))
+        assertEquals("(hello) Next", VoiceActionProcessor.processText(context, "open bracket hello close bracket.Next"))
+        assertEquals("(hello), then", VoiceActionProcessor.processText(context, "open bracket hello close bracket, then"))
     }
 
     @Test

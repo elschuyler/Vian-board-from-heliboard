@@ -397,7 +397,7 @@ object VoiceActionProcessor {
 
         for (trigger in openTriggers) {
             val triggerPattern = buildTriggerPattern(trigger)
-            val regex = Regex("(?i)(?<![\\p{L}\\p{N}_])$triggerPattern(?![\\p{L}\\p{N}_])(?:[ \\t]*,[ \\t]*|[ \\t]*)")
+            val regex = Regex("(?i)(?<![\\p{L}\\p{N}_])$triggerPattern(?![\\p{L}\\p{N}_])(?:[ \\t]*[,.][ \\t]*|[ \\t]*)")
             val edits = mutableListOf<PendingEdit>()
             for (match in regex.findAll(current.text)) {
                 val start = match.range.first
@@ -410,13 +410,20 @@ object VoiceActionProcessor {
 
         for (trigger in closeTriggers) {
             val triggerPattern = buildTriggerPattern(trigger)
-            val regex = Regex("(?i)(?:[ \\t]*,[ \\t]*|[ \\t]*)(?<![\\p{L}\\p{N}_])$triggerPattern(?![\\p{L}\\p{N}_])")
+            val regex = Regex("(?i)(?:[ \\t]*[,.][ \\t]*|[ \\t]*)(?<![\\p{L}\\p{N}_])$triggerPattern(?![\\p{L}\\p{N}_])([ \\t]*\\.)?")
             val edits = mutableListOf<PendingEdit>()
             for (match in regex.findAll(current.text)) {
                 val start = match.range.first
                 val endExclusive = match.range.last + 1
                 if (isRangeProtected(current.mask, start, endExclusive)) continue
-                edits.add(PendingEdit(start, endExclusive, closeOut, protectReplacement = true))
+                val ateTrailingPeriod = match.groups[1] != null
+                val nextChar = current.text.getOrNull(endExclusive)
+                val needsTrailingSpace = ateTrailingPeriod &&
+                    nextChar != null &&
+                    !nextChar.isWhitespace() &&
+                    nextChar !in charArrayOf(',', ';', ':', '!', '?', ')', ']')
+                val replacement = if (needsTrailingSpace) "$closeOut " else closeOut
+                edits.add(PendingEdit(start, endExclusive, replacement, protectReplacement = true))
             }
             current = applyEdits(current, edits)
         }

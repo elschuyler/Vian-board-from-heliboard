@@ -168,3 +168,47 @@
 - **Deviation from requested**: `debug.keystore.base64` and `.build-outputs/app-debug.apk` remain untouched outside explicit deletion scope and are flagged in the security scan report.
 - **Known issue or follow-up needed**: Verify `jni_whisper.cpp` NDK compilation in GitHub Actions CI, remove pre-existing `debug.keystore.base64` and `.build-outputs/app-debug.apk` if not needed in git, and run on-device verification against live Whisper dictation, Voice pause recovery, LogKeeper breadcrumbs, and Privacy/Security Vault pills.
 
+### Receipt 008-06
+- **Timestamp**: 2026-11-22T06:56:00-08:00
+- **Requested**:
+  - Finalize Phase 117 (`w` `\` corner hint, fixed `1–0` number row in Shift/Caps Lock, thicker/bolder `V`/`D` app icon) and implement Phase 118 ("Option 1": strip unwanted Whisper pause `.`/`,` after `"open bracket"` / `"close bracket"` without breaking surrounding punctuation/spacing, and split native Whisper inference into an isolated `:voice` process while keeping mic capture, VAD, actions, and `LogCatcher` in Main IME).
+- **Exact files touched**:
+  - Phase 117 (UI/layout/icon + test):
+    - `app/src/main/assets/layouts/main/qwerty.txt`
+    - `app/src/main/java/helium314/keyboard/latin/utils/PopupKeysUtils.kt`
+    - `app/src/main/assets/layouts/number_row/number_row.json`
+    - `app/src/main/res/drawable/ic_launcher_foreground.xml`
+    - `app/src/main/res/mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/ic_launcher.png`
+    - `app/src/main/res/mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/ic_launcher_round.png`
+    - `app/src/test/java/helium314/keyboard/KeyboardHintsAndNumberRowTest.kt` (new)
+  - Phase 118 (Voice bracket fix + asymmetric `:voice` worker split):
+    - `app/src/main/java/helium314/keyboard/latin/voice/VoiceActionProcessor.kt`
+    - `app/src/main/java/helium314/keyboard/latin/voice/WhisperEngine.kt`
+    - `app/src/main/java/helium314/keyboard/latin/App.kt`
+    - `app/src/main/java/helium314/keyboard/latin/utils/LogCatcher.kt`
+    - `app/src/main/java/helium314/keyboard/latin/voice/VoiceIpcProtocol.kt`
+    - `app/src/main/java/helium314/keyboard/latin/voice/AudioIpcTransport.kt` (new)
+    - `app/src/main/java/helium314/keyboard/latin/voice/WhisperWorkerService.kt` (new)
+    - `app/src/main/java/helium314/keyboard/latin/voice/WhisperWorkerClient.kt` (new)
+    - `app/src/main/java/helium314/keyboard/latin/voice/VoiceInputService.kt`
+    - `app/src/main/AndroidManifest.xml`
+    - `app/src/test/java/helium314/keyboard/latin/voice/VoiceActionsTest.kt`
+    - `app/src/test/java/helium314/keyboard/latin/voice/WhisperWorkerSplitTest.kt` (new)
+  - Bookkeeping & cleanup:
+    - `BLUEPRINT.md`
+    - `receipts/RECEIPTS_008.md`
+    - Deleted auto-generated `debug.keystore` after final Gradle/compile runs
+- **What was actually done**:
+  1. **Phase 117**: Set `w \` hint in `qwerty.txt` and `PopupKeysUtils.getHintText()` fallback priority so `w` shows `\` while keeping `/` and `\` in popups; fixed `number_row.json` so `1–0` remain digits across Shift/Caps Lock with superscript/fraction popups preserved; thickened `V` & `D` vector paths in `ic_launcher_foreground.xml` and regenerated `mdpi`–`xxxhdpi` mipmap PNGs; added `KeyboardHintsAndNumberRowTest` (4 tests).
+  2. **Bracket Full-Stop Fix (`VoiceActionProcessor.kt`)**: Updated `applyWrapperAction()` so pause-induced `.`/`,` right after `"open bracket"` / `"close bracket"` (and custom wrappers) are stripped cleanly while preserving sentence periods before open brackets and re-inserting spacing when words follow a stripped post-close period (`VoiceActionsTest`: 11/11).
+  3. **Asymmetric `:voice` Worker Split**: Isolated **only** `WhisperEngine` + `libwhisper.so` inside `WhisperWorkerService` (`android:process=":voice"`, `android:exported="false"`, `android:stopWithTask="false"`). `VoiceInputService` stays in Main IME holding `AudioRecordPipeline`, `EnergyVad`, `VoiceActionProcessor`, `VoiceReplacementDao`, `VoiceModelManager`, and single-writer `LogCatcher`, and uses pure-Kotlin `recommendedWorkerThreads()` so Main IME never loads `libwhisper.so`. `AudioIpcTransport` transfers PCM floats via `SharedMemory` (`API 27+` inside `@RequiresApi(27)` helpers) with `ParcelFileDescriptor` pipe fallback (`API 24–26`, `Bundle.classLoader = ParcelFileDescriptor::class.java.classLoader`) to bypass Binder's 1 MB limit. `WhisperWorkerClient` manages async bind queuing, `5000ms` connect timeout, payload cleanup, and `IBinder.DeathRecipient` so worker `lmkd` OOM kill or native crash transitions `VoiceInputService` to `PAUSED` without affecting `LatinIME`. Also fixed `VoiceInputService` `isTranscribing` clearing when older interim results finish while `pendingFinalCount > 0`.
+  4. **Headroom & Process-Init Guard**: Enforced `availMem` check in `WhisperEngine.checkMemoryHeadroom()` even when `requireModelOverhead = false`, converted `WhisperEngine.ensureNativeLoaded()` to lazy initialization, and added `App.isVoiceWorkerProcess()` early return in `App.onCreate()` before `LogCatcher.init()` and keyboard/Settings singletons.
+- **How it was verified**:
+  - Local Gradle/Robolectric/JVM/R8/lintVital/applet verification only:
+    - **84/84 tests PASSED** (`0` failures, `0` errors, `0` skipped) across **17 suites** (`BackupCryptoTest` [7], `DesktopShortcutsTest` [6], `InputTest` [6], `KdbxAttachmentTest` [1], `KeySpecParserTest` [2], `KeyboardHintsAndNumberRowTest` [4], `LayoutTest` [1], `LiteDictionaryDropTest` [1], `PrivacyVaultPillTest` [6], `SaveGestureDataTest` [3], `SpellCheckerTest` [2], `StabilizationHardeningTest` [9], `StabilizationRegressionTest` [11], `SubtypeTest` [2], `VaultLockoutTest` [7], `VoiceActionsTest` [11], `WhisperWorkerSplitTest` [5]). Note: Robolectric offline pipe test executed `createPipeOutgoing` directly under SDK 36 with `100ms` writer flush delay due to missing API 26 offline jar and file-backed `ShadowParcelFileDescriptor`.
+    - `gradle :app:assembleMinifiedDebug :app:lintVitalMinifiedDebug --no-daemon` passed (`BUILD SUCCESSFUL`).
+    - `compile_applet` passed (`Build succeeded - the applet is compiled`).
+  - **Not tested locally**: Live on-device microphone recording, native C++ `libwhisper.so` inference in `:voice`, API 24–26 physical pipe IPC, and OS `lmkd` kill recovery on hardware (requires GitHub Actions APK export & device install).
+- **Deviation from requested**: None.
+- **Known issue or follow-up needed**: Pre-existing `debug.keystore.base64`, `.build-outputs/app-debug.apk`, and fallback `"android"`/`"androiddebugkey"` strings in `app/build.gradle.kts` remain untouched outside Phase 117–118 scope (already tracked in Security Findings). Verify live Whisper `:voice` dictation, worker kill-to-pause recovery, bracket dictation, and Phase 117 UI updates on physical device after GitHub Actions CI build.
+
