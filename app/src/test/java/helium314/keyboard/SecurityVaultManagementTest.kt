@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package helium314.keyboard
+
+import android.content.Context
+import android.net.Uri
+import androidx.test.core.app.ApplicationProvider
+import app.keemobile.kotpass.database.KeePassDatabase
+import app.keemobile.kotpass.database.decode
+import helium314.keyboard.security.vault.data.SecurityVaultDao
+import helium314.keyboard.security.vault.data.VaultAttachmentEntity
+import helium314.keyboard.security.vault.data.VaultEntryEntity
+import helium314.keyboard.security.vault.data.VaultGroupEntity
+import helium314.keyboard.security.vault.engine.KdbxRepository
+import helium314.keyboard.settings.dialogs.buildVaultBreadcrumbPath
+import helium314.keyboard.settings.dialogs.buildVaultFolderHierarchy
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class SecurityVaultManagementTest {
+    private lateinit var context: Context
+    private lateinit var dao: SecurityVaultDao
+
+    @BeforeTest
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        SecurityVaultDao.resetInstance()
+        dao = SecurityVaultDao.getInstance(context)
+        dao.clearAll()
+    }
+
+    @AfterTest
+    fun tearDown() {
+        dao.clearAll()
+        SecurityVaultDao.resetInstance()
+    }
+
+    @Test
+    fun ensureRootGroup_createsSingleCanonicalRoot_andCreateFolderNestsUnderRoot() {
+        val root = dao.ensureRootGroup()
+        assertNull(root.parentGroupUuid)
+        assertEquals(SecurityVaultDao.DEFAULT_ROOT_NAME, root.name)
+
+        // Calling again must reuse the same canonical root
+        val rootAgain = dao.ensureRootGroup("Other")
+        assertEquals(root.groupUuid, rootAgain.groupUuid)
+
+        val work = dao.createFolder("  Work  ", null)
+        assertNotNull(work)
+        assertEquals("Work", work.name)
+        assertEquals(root.groupUuid, work.parentGroupUuid)
+
+        val banking = dao.createFolder("Banking", work.groupUuid)
+        assertNotNull(banking)
+        assertEquals(work.groupUuid, banking.parentGroupUuid)
+
+        assertEquals(3, dao.getGroupCount())
+    }
+
+    @Test
+    fun renameGroup_andUpdateEntry_preserveEntriesAndAttachmentsWithoutCascadeWipe() {
+        val root = dao.ensureRootGroup()
+        val folder = dao.createFolder("Personal", root.groupUuid)!!
+        val entry = VaultEntryEntity(
+            entryUuid = "entry-1",
+            groupUuid = folder.groupUuid,
+            title = "GitHub",
+            username = "alice"
+        )
+        assertTrue(dao.insertOrUpdateEntry(entry))
+
+        val attachment = VaultAttachmentEntity(
+            attachmentUuid = "att-1",
+            entryUuid = entry.entryUuid,
+            filename = "recovery.txt",
+            mimeType = "text/plain",
+            dataBlobEncrypted = byteArrayOf(1, 2, 3, 4)
+        )
+        assertTrue(dao.insertOrUpdateAttachment(attachment))
+
+        // Renaming or updating group via insertOrUpdateGroup must NOT cascade-delete child entries/attachments.
+        assertTrue(dao.renameGroup(folder.groupUuid, "Accounts"))
+        assertTrue(dao.insertOrUpdateGroup(folder.copy(name = "AccountsUpdated")))
+        assertNotNull(dao.getEntry(entry.entryUuid))
+        assertEquals(1, dao.getAttachmentsForEntry(entry.entryUuid).size)
+
+        // Updating entry via insertOrUpdateEntry must NOT cascade-delete attachments.
+        assertTrue(dao.insertOrUpdateEntry(entry.copy(title = "GitHub Updated")))
+        assertEquals("GitHub Updated", dao.getEntry(entry.entryUuid)?.title)
+        assertEquals(1, dao.getAttachmentsForEntry(entry.entryUuid).size)
+    }
+
+    @Test
+    fun moveItems_supportsMovingIntoAndOut_whileRejectingCyclesAndRootMove() {
+        val root = dao.ensureRootGroup()
+        val work = dao.createFolder("Work", root.groupUuid)!!
+        val finance = dao.createFolder("Finance", work.groupUuid)!!
+        val personal = dao.createFolder("Personal", root.groupUuid)!!
+
+        val e1 = VaultEntryEntity("e1", root.groupUuid, "Root Entry")
+        val e2 = VaultEntryEntity("e2", finance.groupUuid, "Bank Login")
+        assertTrue(dao.insertOrUpdateEntry(e1))
+        assertTrue(dao.insertOrUpdateEntry(e2))
+
+        // Move root entry + personal folder INTO work
+        assertTrue(dao.moveItems(setOf("e1"), setOf(personal.groupUuid), work.groupUuid))
+        assertEquals(work.groupUuid, dao.getEntry("e1")?.groupUuid)
+        assertEquals(work.groupUuid, dao.getGroup(personal.groupUuid)?.parentGroupUuid)
+
+        // Move entry OUT of deep subfolder back up to root
+        assertTrue(dao.moveItems(setOf("e2"), emptySet(), root.groupUuid))
+        assertEquals(root.groupUuid, dao.getEntry("e2")?.groupUuid)
+
+        // Cycle protection: cannot move "Work" into itself or its descendant "Finance" or "Personal"
+        assertFalse(dao.moveItems(emptySet(), setOf(work.groupUuid), work.groupUuid))
+        assertFalse(dao.moveItems(emptySet(), setOf(work.groupUuid), finance.groupUuid))
+        assertFalse(dao.moveItems(emptySet(), setOf(work.groupUuid), personal.groupUuid))
+        assertEquals(root.groupUuid, dao.getGroup(work.groupUuid)?.parentGroupUuid)
+
+        // Root protection: cannot move canonical root into a child folder
+        assertFalse(dao.moveItems(emptySet(), setOf(root.groupUuid), personal.groupUuid))
+        assertNull(dao.getGroup(root.groupUuid)?.parentGroupUuid)
+    }
+
+    @Test
+    fun deleteItems_recursivelyDeletesSubfoldersEntriesAndOffloadedBinFiles() {
+        val root = dao.ensureRootGroup()
+        val work = dao.createFolder("Work", root.groupUuid)!!
+        val nested = dao.createFolder("Nested", work.groupUuid)!!
+        val keepFolder = dao.createFolder("Keep", root.groupUuid)!!
+
+        val nestedEntry = VaultEntryEntity("e-nested", nested.groupUuid, "Nested Secret")
+        val keepEntry = VaultEntryEntity("e-keep", keepFolder.groupUuid, "Keep Secret")
+        assertTrue(dao.insertOrUpdateEntry(nestedEntry))
+        assertTrue(dao.insertOrUpdateEntry(keepEntry))
+
+        // > 128 KB triggers offloaded FILE:<uuid>.bin storage in vault_attachments/
+        val largeEncryptedBlob = ByteArray(140 * 1024) { 0x42 }
+        val attUuid = "att-large-1"
+        assertTrue(
+            dao.insertOrUpdateAttachment(
+                VaultAttachmentEntity(
+                    attachmentUuid = attUuid,
+                    entryUuid = nestedEntry.entryUuid,
+                    filename = "cert.p12",
+                    mimeType = "application/x-pkcs12",
+                    dataBlobEncrypted = largeEncryptedBlob
+                )
+            )
+        )
+        val offloadedFile = File(File(context.noBackupFilesDir, "vault_attachments"), "$attUuid.bin")
+        assertTrue(offloadedFile.exists(), "Expected offloaded .bin file to exist before delete")
+
+        // Delete parent folder "Work" (must recursively delete "Nested", "e-nested", DB attachment, and .bin file)
+        assertTrue(dao.deleteItems(emptySet(), setOf(work.groupUuid)))
+
+        assertNull(dao.getGroup(work.groupUuid))
+        assertNull(dao.getGroup(nested.groupUuid))
+        assertNull(dao.getEntry(nestedEntry.entryUuid))
+        assertFalse(offloadedFile.exists(), "Expected offloaded .bin file to be deleted recursively")
+
+        // Unrelated items and canonical root must remain intact
+        assertNotNull(dao.getGroup(root.groupUuid))
+        assertNotNull(dao.getGroup(keepFolder.groupUuid))
+        assertNotNull(dao.getEntry(keepEntry.entryUuid))
+    }
+
+    @Test
+    fun hierarchyAndBreadcrumbs_matchKeePassDxOrder_andExportToKdbxRoundTrips() {
+        val root = dao.ensureRootGroup("MainVault")
+        val work = dao.createFolder("Work", root.groupUuid)!!
+        val alpha = dao.createFolder("Alpha", root.groupUuid)!!
+        val sub = dao.createFolder("Cloud", work.groupUuid)!!
+        val entry = VaultEntryEntity("e-cloud", sub.groupUuid, "AWS Console", username = "ops")
+        assertTrue(dao.insertOrUpdateEntry(entry))
+
+        val hierarchy = buildVaultFolderHierarchy(dao.getAllGroups(), dao.getAllEntries())
+        assertEquals(listOf("MainVault", "Alpha", "Work", "Cloud"), hierarchy.map { it.group.name })
+        assertEquals(listOf(0, 1, 1, 2), hierarchy.map { it.depth })
+        assertEquals(1, hierarchy.last().directEntryCount)
+
+        val breadcrumbs = buildVaultBreadcrumbPath(sub.groupUuid, dao.getAllGroups())
+        assertEquals(listOf("MainVault", "Work", "Cloud"), breadcrumbs.map { it.name })
+
+        // Verify KDBX export retains every moved folder & entry under canonical root
+        val exportFile = File(context.cacheDir, "vault_hierarchy_roundtrip.kdbx")
+        val password = "test-master-password".toCharArray()
+        try {
+            val exported = KdbxRepository.exportToUri(context, Uri.fromFile(exportFile), password, null)
+            assertTrue(exported)
+
+            val decoded = exportFile.inputStream().use {
+                KeePassDatabase.decode(it, KdbxRepository.createCredentials(password, null))
+            }
+            assertEquals("MainVault", decoded.content.group.name)
+            val workOut = decoded.content.group.groups.firstOrNull { it.name == "Work" }
+            assertNotNull(workOut)
+            val cloudOut = workOut.groups.firstOrNull { it.name == "Cloud" }
+            assertNotNull(cloudOut)
+            assertEquals("AWS Console", cloudOut.entries.single().fields["Title"]?.content)
+        } finally {
+            exportFile.delete()
+        }
+    }
+}

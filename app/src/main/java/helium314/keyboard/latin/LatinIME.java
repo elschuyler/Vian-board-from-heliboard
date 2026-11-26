@@ -2483,7 +2483,7 @@ public class LatinIME extends InputMethodService implements
     }
 
     public void setGestureDataGatheringMode(EditorInfo editorInfo, boolean restarting) {
-        if (mSettings.getCurrent().mLiteMode) {
+        if (editorInfo == null || mSettings.getCurrent().mLiteMode) {
             GestureDataGatheringKt.useBackgroundGathering = false;
             mKeyboardSwitcher.setBackgroundGatheringIndicator(false, false, false);
             mDictionaryFacilitator = mOriginalDictionaryFacilitator;

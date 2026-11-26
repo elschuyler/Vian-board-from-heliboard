@@ -108,8 +108,11 @@ class KeyboardActionListenerImpl(private val latinIME: LatinIME, private val inp
         when (primaryCode) {
             KeyCode.TOGGLE_AUTOCORRECT -> return settings.toggleAutoCorrect()
             KeyCode.TOGGLE_INCOGNITO_MODE -> {
+                val wasTempActive = TempIncognitoManager.isActive
                 TempIncognitoManager.onKeyboardClosed()
-                settings.toggleAlwaysIncognitoMode()
+                if (!wasTempActive) {
+                    settings.toggleAlwaysIncognitoMode()
+                }
                 BackgroundGatheringCache.clear()
                 latinIME.setGestureDataGatheringMode(latinIME.currentInputEditorInfo, false)
                 return

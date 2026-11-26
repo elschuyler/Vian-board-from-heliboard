@@ -74,6 +74,11 @@ import helium314.keyboard.security.vault.data.VaultGroupEntity
 import helium314.keyboard.security.vault.generator.PasswordGenerator
 import helium314.keyboard.security.vault.totp.TotpGenerator
 import helium314.keyboard.settings.SearchSettingsScreen
+import helium314.keyboard.settings.dialogs.VaultFolderPickerDialog
+import helium314.keyboard.settings.dialogs.buildVaultFolderHierarchy
+import helium314.keyboard.settings.dialogs.formatVaultGroupPath
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -91,11 +96,12 @@ import java.util.UUID
 @Composable
 fun KdbxEntryEditorScreen(
     entryUuid: String? = null,
+    initialGroupUuid: String? = null,
     onClickBack: () -> Unit,
 ) {
     val context = LocalContext.current
     val dao = remember { SecurityVaultDao.getInstance(context) }
-    val groups = remember { dao.getAllGroups() }
+    var groups by remember { mutableStateOf(dao.getAllGroups()) }
     val entry = remember { entryUuid?.let { dao.getEntry(it) } }
     val isEditing = entry != null
     val suggestedLinks = remember { SecurityVaultContextSniffer.getSuggestedLinks() }
@@ -113,9 +119,13 @@ fun KdbxEntryEditorScreen(
     var notes by remember {
         mutableStateOf(VaultCryptoManager.decryptToString(entry?.notesEncrypted) ?: "")
     }
-    var selectedGroupUuid by remember {
-        mutableStateOf(entry?.groupUuid ?: groups.firstOrNull()?.groupUuid ?: "default_group")
+    val fallbackGroupUuid = remember(groups, initialGroupUuid, entry) {
+        val validInitial = initialGroupUuid?.takeIf { id -> groups.any { it.groupUuid == id } }
+        val rootOrFirst = groups.firstOrNull { it.parentGroupUuid == null } ?: groups.firstOrNull()
+        entry?.groupUuid ?: validInitial ?: rootOrFirst?.groupUuid
     }
+    var selectedGroupUuid by remember { mutableStateOf(fallbackGroupUuid) }
+    var showFolderPicker by remember { mutableStateOf(false) }
 
     // Custom Fields Map (parsed from customFieldsJson)
     var customFieldsList by remember {
@@ -275,9 +285,13 @@ fun KdbxEntryEditorScreen(
                                         } else null
 
 
+                                        val resolvedGroupUuid = selectedGroupUuid
+                                            ?.takeIf { id -> dao.getGroup(id) != null }
+                                            ?: dao.ensureRootGroup().groupUuid
+
                                         val updated = VaultEntryEntity(
                                             entryUuid = entry?.entryUuid ?: UUID.randomUUID().toString(),
-                                            groupUuid = selectedGroupUuid,
+                                            groupUuid = resolvedGroupUuid,
                                             title = title.ifBlank { "Untitled" },
                                             username = username.ifBlank { null },
                                             passwordEncrypted = passEncrypted,
@@ -287,15 +301,19 @@ fun KdbxEntryEditorScreen(
                                             customFieldsJson = customJson,
                                             updatedAt = System.currentTimeMillis()
                                         )
-                                        dao.insertOrUpdateEntry(updated)
-                                        for (att in attachmentsList) {
-                                            dao.insertOrUpdateAttachment(att.copy(entryUuid = updated.entryUuid))
+                                        val saved = dao.insertOrUpdateEntry(updated)
+                                        if (saved) {
+                                            for (att in attachmentsList) {
+                                                dao.insertOrUpdateAttachment(att.copy(entryUuid = updated.entryUuid))
+                                            }
+                                            for (delUuid in deletedAttachmentUuids) {
+                                                dao.deleteAttachment(delUuid)
+                                            }
+                                            Toast.makeText(context, "Entry saved successfully", Toast.LENGTH_SHORT).show()
+                                            onClickBack()
+                                        } else {
+                                            Toast.makeText(context, R.string.vault_toast_save_failed, Toast.LENGTH_SHORT).show()
                                         }
-                                        for (delUuid in deletedAttachmentUuids) {
-                                            dao.deleteAttachment(delUuid)
-                                        }
-                                        Toast.makeText(context, "Entry saved successfully", Toast.LENGTH_SHORT).show()
-                                        onClickBack()
                                     },
                                     enabled = title.isNotBlank()
                                 ) {
@@ -330,6 +348,65 @@ fun KdbxEntryEditorScreen(
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary
                         )
+
+                        val folderDisplayPath = remember(selectedGroupUuid, groups) {
+                            formatVaultGroupPath(selectedGroupUuid, groups)
+                                .ifBlank { SecurityVaultDao.DEFAULT_ROOT_NAME }
+                        }
+
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    if (groups.isEmpty()) {
+                                        val root = dao.ensureRootGroup()
+                                        groups = dao.getAllGroups()
+                                        if (selectedGroupUuid == null) {
+                                            selectedGroupUuid = root.groupUuid
+                                        }
+                                    }
+                                    showFolderPicker = true
+                                }
+                                .testTag("entry_editor_folder_selector"),
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_folder),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.vault_editor_folder_label),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = folderDisplayPath,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_arrow_right_rounded),
+                                    contentDescription = stringResource(R.string.vault_editor_pick_folder_title),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
 
                         OutlinedTextField(
                             value = title,
@@ -781,5 +858,22 @@ fun KdbxEntryEditorScreen(
                 Spacer(modifier = Modifier.height(16.dp))
             }
         }
+    }
+
+    if (showFolderPicker) {
+        val allEntries = remember(groups) { dao.getAllEntries() }
+        val folderNodes = remember(groups, allEntries) {
+            buildVaultFolderHierarchy(groups, allEntries)
+        }
+        VaultFolderPickerDialog(
+            title = stringResource(R.string.vault_editor_pick_folder_title),
+            folderNodes = folderNodes,
+            currentGroupUuid = selectedGroupUuid,
+            onDismiss = { showFolderPicker = false },
+            onSelectGroup = { chosen ->
+                selectedGroupUuid = chosen.groupUuid
+                showFolderPicker = false
+            }
+        )
     }
 }

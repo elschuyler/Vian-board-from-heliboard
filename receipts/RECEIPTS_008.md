@@ -212,3 +212,75 @@
 - **Deviation from requested**: None.
 - **Known issue or follow-up needed**: Pre-existing `debug.keystore.base64`, `.build-outputs/app-debug.apk`, and fallback `"android"`/`"androiddebugkey"` strings in `app/build.gradle.kts` remain untouched outside Phase 117–118 scope (already tracked in Security Findings). Verify live Whisper `:voice` dictation, worker kill-to-pause recovery, bracket dictation, and Phase 117 UI updates on physical device after GitHub Actions CI build.
 
+### Receipt 008-07
+- **Timestamp**: 2026-11-24T13:53:30-08:00
+- **Requested**:
+  - Finalize and verify the post-audit `:voice` worker hardening fixes (`VoiceInputService` `cancellationEpoch` / active-session `IDLE_AUTO_SHUTDOWN_MS` / `TRIM_MEMORY_UI_HIDDEN`, `WhisperWorkerClient` `sendNow`/handshake/thread-safe `handleConnectionLost`, `WhisperEngine` logcat & fallback logging, `LogCatcher` tag cleanup, expanded `WhisperWorkerSplitTest`), and implement **Phase 119** (long-press toolbar chevron `toolbarExpandKey` to toggle incognito ON when normal and remove incognito when incognito icon is shown, keep floating chevron drag intact, fix `TempIncognitoManager` exit via `TOGGLE_INCOGNITO_MODE`, guard app-enforced `mNoLearning`, and guard null `EditorInfo` in `LatinIME.setGestureDataGatheringMode`).
+- **Exact files touched**:
+  - Prior-turn `:voice` hardening finalized & verified here:
+    - `app/src/main/java/helium314/keyboard/latin/voice/VoiceInputService.kt`
+    - `app/src/main/java/helium314/keyboard/latin/voice/WhisperWorkerClient.kt`
+    - `app/src/main/java/helium314/keyboard/latin/voice/WhisperWorkerService.kt`
+    - `app/src/main/java/helium314/keyboard/latin/voice/WhisperEngine.kt`
+    - `app/src/main/java/helium314/keyboard/latin/utils/LogCatcher.kt`
+    - `app/src/test/java/helium314/keyboard/latin/voice/WhisperWorkerSplitTest.kt` (expanded to 10 tests)
+  - Phase 119 (Chevron long-press incognito toggle):
+    - `app/src/main/res/values/strings.xml`
+    - `app/src/main/java/helium314/keyboard/keyboard/KeyboardActionListenerImpl.kt`
+    - `app/src/main/java/helium314/keyboard/latin/suggestions/SuggestionStripView.kt`
+    - `app/src/main/java/helium314/keyboard/latin/LatinIME.java`
+    - `app/src/test/java/helium314/keyboard/ChevronIncognitoToggleTest.kt` (new, 5 tests)
+  - Bookkeeping & cleanup:
+    - `BLUEPRINT.md`
+    - `receipts/RECEIPTS_008.md`
+    - Deleted auto-generated `debug.keystore` after final Gradle/compile runs
+- **What was actually done**:
+  1. **`:voice` Worker Concurrency & Lifecycle Hardening**: Added `cancellationEpoch` guard in `VoiceInputService.triggerInference()` so stale queued executor tasks cannot re-bind `:voice` after worker death, failure pause, release, or `onDestroy`; excluded `TRIM_MEMORY_UI_HIDDEN` and active-session `IDLE_AUTO_SHUTDOWN_MS` exits; updated `WhisperWorkerClient.onServiceConnected` to break `opsToFlush` on first `sendNow` failure while closing remaining queued payloads, routed `sendNow` failures through `handleConnectionLost`, and ensured `listener.onWorkerDied` runs on `mainHandler`; updated `WhisperEngine` FUTO fallback catch blocks to `logI`; expanded `WhisperWorkerSplitTest` to 10 tests.
+  2. **Toolbar Chevron Long-Press Incognito Toggle (`SuggestionStripView.kt`, `strings.xml`)**: Added `toolbarExpandKey` handling in `onLongClick()` / `onLongClickToolbarExpandKey()` and bound `setOnLongClickListener(if (toolbarExpandKey.isVisible) this else null)` with synced `isClickable` / `isLongClickable` flags in `updateKeys()`. Toggles persistent incognito ON when docked normal, removes persistent or 2-min temporary incognito when incognito icon is shown, preserves `FloatingKeyboardUtils.setupChevronDrag()` when floating mode is active, and displays `R.string.incognito_enforced_by_app` toast without flipping `PREF_ALWAYS_INCOGNITO_MODE` when incognito is required solely by `InputAttributes.mNoLearning` / `mIsPasswordField`.
+  3. **`TempIncognitoManager` Toggle Fix & Null `EditorInfo` Guard (`KeyboardActionListenerImpl.kt`, `LatinIME.java`)**: Recorded `wasTempActive` before calling `TempIncognitoManager.onKeyboardClosed()` inside `KeyCode.TOGGLE_INCOGNITO_MODE` and skipped `settings.toggleAlwaysIncognitoMode()` when exiting temporary incognito (fixing a bug that flipped incognito back ON). Guarded `LatinIME.setGestureDataGatheringMode` when `editorInfo == null`.
+  4. **Added `ChevronIncognitoToggleTest` (5 tests)**: Verified persistent toggle ON/OFF + icon swap, 2-min temp incognito exit, `mNoLearning` toast guard, non-expandable `TOOLBAR_KEYS` removal, and floating-mode touch interception vs docked long-click.
+- **How it was verified**:
+  - Local Gradle/Robolectric/JVM/R8/lintVital/applet verification only:
+    - **94/94 tests PASSED** (`0` failures, `0` errors, `0` skipped) across **18 suites** (`BackupCryptoTest` [7], `ChevronIncognitoToggleTest` [5], `DesktopShortcutsTest` [6], `InputTest` [6], `KdbxAttachmentTest` [1], `KeySpecParserTest` [2], `KeyboardHintsAndNumberRowTest` [4], `LayoutTest` [1], `LiteDictionaryDropTest` [1], `PrivacyVaultPillTest` [6], `SaveGestureDataTest` [3], `SpellCheckerTest` [2], `StabilizationHardeningTest` [9], `StabilizationRegressionTest` [11], `SubtypeTest` [2], `VaultLockoutTest` [7], `VoiceActionsTest` [11], `WhisperWorkerSplitTest` [10]).
+    - `gradle :app:assembleMinifiedDebug :app:lintVitalMinifiedDebug --no-daemon` passed (`BUILD SUCCESSFUL`).
+    - `compile_applet` passed (`Build succeeded - the applet is compiled`).
+  - **Not tested locally**: Live on-device microphone Whisper `:voice` dictation, NDK C++ `libwhisper.so` compilation/execution, physical OS `lmkd` kill recovery, and touch-gestured floating chevron drag/long-press on hardware (requires GitHub Actions CI APK export & device install).
+- **Deviation from requested**: Added a defensive `editorInfo == null` guard in `LatinIME.setGestureDataGatheringMode` (triggered by tests when `currentInputEditorInfo` is null, also preventing real-device NPE on 2-min `TempIncognitoManager` expiry after keyboard close).
+- **Known issue or follow-up needed**: Pre-existing `debug.keystore.base64`, `.build-outputs/app-debug.apk`, and fallback `"android"`/`"androiddebugkey"` strings in `app/build.gradle.kts` remain in the workspace outside scope (tracked in Security Findings). Verify `:voice` dictation, chevron long-press incognito toggle, floating chevron drag, and Phase 117–119 changes on device once built via GitHub Actions CI.
+
+### Receipt 008-08
+- **Timestamp**: 2026-11-25T14:18:00-08:00
+- **Requested**:
+  - Implement **Phase 120** (KeePassDX-style Security Vault Entries browser with drill-down folders + auto-scrolling breadcrumbs, name-only Create/Rename Folder dialogs, Speed-Dial `+` FAB for New Entry / New Folder, pure long-press Selection Mode CAB with Select All / Rename / Move / Delete + 1-tap Move-up shortcut, Entry Editor Folder selector, and `SecurityVaultDao` canonical root + non-destructive `UPDATE`-then-`INSERT` + cycle/root-guarded move + recursive subfolder/`.bin` cleanup) and implement **Option A** for the `w` key (`/` corner hint with both `/` and `\` retained in long-press popups).
+- **Exact files touched**:
+  - Phase 120 (Security Vault Management):
+    - `app/src/main/java/helium314/keyboard/security/vault/data/SecurityVaultDao.kt`
+    - `app/src/main/java/helium314/keyboard/settings/dialogs/VaultFolderDialogs.kt` (new)
+    - `app/src/main/java/helium314/keyboard/settings/screens/KdbxEntriesComponents.kt` (new)
+    - `app/src/main/java/helium314/keyboard/settings/screens/KdbxEntriesScreen.kt`
+    - `app/src/main/java/helium314/keyboard/settings/SettingsNavHost.kt`
+    - `app/src/main/java/helium314/keyboard/settings/screens/KdbxEntryEditorScreen.kt`
+    - `app/src/main/res/drawable/ic_drive_file_move.xml` (new)
+    - `app/src/main/res/values/strings.xml`
+    - `app/src/test/java/helium314/keyboard/SecurityVaultManagementTest.kt` (new, 5 tests)
+  - Option A (`w` key `/` corner hint):
+    - `app/src/main/assets/layouts/main/qwerty.txt`
+    - `app/src/main/java/helium314/keyboard/latin/utils/PopupKeysUtils.kt`
+    - `app/src/test/java/helium314/keyboard/KeyboardHintsAndNumberRowTest.kt`
+  - Bookkeeping & cleanup:
+    - `BLUEPRINT.md`
+    - `receipts/RECEIPTS_008.md`
+    - Deleted auto-generated `debug.keystore` after final Gradle/compile runs
+- **What was actually done**:
+  1. **`SecurityVaultDao.kt` Integrity & Bulk Ops**: Replaced `CONFLICT_REPLACE` in `insertOrUpdateGroup` and `insertOrUpdateEntry` with transactional `UPDATE`-then-`INSERT` to avoid SQLite `ON DELETE CASCADE` child loss; added `ensureRootGroup(DEFAULT_ROOT_NAME = "Vault")`, `createFolder`, `renameGroup`, `getDescendantGroupUuids`, cycle/root-guarded `moveItems`, and recursive transactional `deleteItems` / `deleteGroup` / `deleteEntry` cleanup including offloaded `vault_attachments/*.bin` files.
+  2. **KeePassDX Vault Browser & Folder Dialogs (`KdbxEntriesScreen.kt`, `KdbxEntriesComponents.kt`, `VaultFolderDialogs.kt`, `strings.xml`, `ic_drive_file_move.xml`)**: Built single-scaffold browser with dual-mode `TopAppBar`, horizontal `VaultBreadcrumbBar`, folders-first list with recursive counts, dimmed Speed-Dial `+` FAB (`New Entry` / `New Folder`), pure long-press Selection Mode CAB (`Select All`, single-folder `Rename`, hierarchical `Move` dialog with `Move up` shortcut & cycle-disabled targets, recursive-impact `Delete` confirmation), vault-wide search with path badges, and `BackHandler` stack.
+  3. **Navigation & Entry Editor (`SettingsNavHost.kt`, `KdbxEntryEditorScreen.kt`)**: Passed active `groupUuid` on New Entry (`KdbxEntryEditor?uuid={uuid}&groupUuid={groupUuid}`), added `entry_editor_folder_selector` + `VaultFolderPickerDialog`, added `ensureRootGroup()` save fallback, and checked `insertOrUpdateEntry` boolean return before closing.
+  4. **`w` Key `/` Corner Hint — Option A (`qwerty.txt`, `PopupKeysUtils.kt`, `KeyboardHintsAndNumberRowTest.kt`)**: Changed `qwerty.txt:2` from `w \` to `w / \`, removed the Phase 117 `w -> \` override from `PopupKeysUtils.getHintText()`, and updated the 2 `w` key tests in `KeyboardHintsAndNumberRowTest` to verify `hintLabel == "/"` with `"/"` and `"\\"` preserved in popup keys.
+- **How it was verified**:
+  - Local Gradle/Robolectric/JVM/R8/lintVital/applet verification only:
+    - **99/99 tests PASSED** (`0` failures, `0` errors, `0` skipped) across **19 suites** (`BackupCryptoTest` [7], `ChevronIncognitoToggleTest` [5], `DesktopShortcutsTest` [6], `InputTest` [6], `KdbxAttachmentTest` [1], `KeySpecParserTest` [2], `KeyboardHintsAndNumberRowTest` [4], `LayoutTest` [1], `LiteDictionaryDropTest` [1], `PrivacyVaultPillTest` [6], `SaveGestureDataTest` [3], `SecurityVaultManagementTest` [5], `SpellCheckerTest` [2], `StabilizationHardeningTest` [9], `StabilizationRegressionTest` [11], `SubtypeTest` [2], `VaultLockoutTest` [7], `VoiceActionsTest` [11], `WhisperWorkerSplitTest` [10]).
+    - `gradle :app:assembleMinifiedDebug :app:lintVitalMinifiedDebug --no-daemon` passed (`BUILD SUCCESSFUL`).
+    - `compile_applet` passed (`Build succeeded - the applet is compiled`).
+  - **Not tested locally**: Compose UI touch/long-press gestures, Speed-Dial scrim/FAB animations, and on-device keyboard `w` key rendering / popup selection (not executed on an emulator or physical device locally; requires GitHub Actions CI APK build & device install).
+- **Deviation from requested**: None.
+- **Known issue or follow-up needed**: Pre-existing `debug.keystore.base64`, `.build-outputs/app-debug.apk`, and fallback `"android"`/`"androiddebugkey"` strings in `app/build.gradle.kts` remain in the workspace outside scope (tracked in Security Findings). Verify Security Vault drill-down/folder CRUD/CAB flows and `w` key `/` hint + `/ \` popups on device once built via GitHub Actions CI.

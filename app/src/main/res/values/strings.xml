@@ -1034,6 +1034,8 @@ New dictionary:
     <string name="spell_check_suggestions">Show spellchecker suggestions</string>
     <!-- Description for toggling suggestions when using the spell checker -->
     <string name="spell_check_suggestions_summary">Show suggestions when selecting a word with red underline. Requires setting app as default spell checker.</string>
+    <!-- Toast shown when long-pressing the incognito toolbar icon while incognito is required by the active app or password field -->
+    <string name="incognito_enforced_by_app">Incognito required by current app</string>
 
 
     <!-- gesture data gathering, new strings for normal use should go above -->
@@ -1474,6 +1476,44 @@ New dictionary:
     <string name="pref_sliding_key_input_preview_summary">Display elastic rubber-band line and origin spot while sliding from Shift or Symbol keys</string>
 
     <string name="desktop_shortcuts_max_slots_warning">Max 7 modal button slots. Turn one off first.</string>
+
+    <!-- Security Vault Entries Browser & Folder Management -->
+    <string name="vault_entries_title">Vault Entries</string>
+    <string name="vault_entries_search_hint">Search entries by title, username, URL…</string>
+    <string name="vault_entries_empty_title">No items in this folder</string>
+    <string name="vault_entries_empty_hint">Tap + below to add an entry or create a folder</string>
+    <string name="vault_entries_search_empty">No matching entries found</string>
+    <string name="vault_fab_add_entry">New Entry</string>
+    <string name="vault_fab_add_folder">New Folder</string>
+    <string name="vault_fab_open_actions">Create entry or folder</string>
+    <string name="vault_fab_close_actions">Close creation menu</string>
+    <string name="vault_create_folder_title">New Folder</string>
+    <string name="vault_rename_folder_title">Rename Folder</string>
+    <string name="vault_folder_name_label">Folder Name</string>
+    <string name="vault_folder_create_action">Create</string>
+    <string name="vault_folder_save_action">Save</string>
+    <string name="vault_folder_parent_prefix">In: %1$s</string>
+    <string name="vault_cab_selected_count">%1$d selected</string>
+    <string name="vault_cab_select_all">Select all</string>
+    <string name="vault_cab_clear_selection">Exit selection</string>
+    <string name="vault_cab_rename">Rename</string>
+    <string name="vault_cab_move">Move</string>
+    <string name="vault_cab_delete">Delete</string>
+    <string name="vault_move_dialog_title">Move %1$d item(s) to…</string>
+    <string name="vault_move_up_to">Move up to %1$s</string>
+    <string name="vault_move_root_badge">Root</string>
+    <string name="vault_move_current_badge">Current</string>
+    <string name="vault_move_unavailable_badge">Unavailable</string>
+    <string name="vault_delete_confirm_title">Delete selected items?</string>
+    <string name="vault_delete_confirm_summary">This permanently deletes %1$s (and any encrypted attachments inside).</string>
+    <string name="vault_editor_folder_label">Folder</string>
+    <string name="vault_editor_pick_folder_title">Choose Folder</string>
+    <string name="vault_toast_folder_created">Folder \"%1$s\" created</string>
+    <string name="vault_toast_folder_renamed">Folder renamed</string>
+    <string name="vault_toast_moved">Moved to \"%1$s\"</string>
+    <string name="vault_toast_move_failed">Unable to move into selected folder</string>
+    <string name="vault_toast_deleted">Deleted %1$d item(s)</string>
+    <string name="vault_toast_save_failed">Failed to save entry</string>
 
     <!-- new strings should go above the section for gesture data gathering -->
 </resources>

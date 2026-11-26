@@ -27,6 +27,7 @@ import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.RelativeLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.view.doOnNextLayout
 import androidx.core.view.isVisible
@@ -49,6 +50,7 @@ import helium314.keyboard.latin.settings.Defaults
 import helium314.keyboard.latin.settings.Settings
 import helium314.keyboard.latin.utils.ToolbarKey
 import helium314.keyboard.latin.utils.ToolbarMode
+import helium314.keyboard.latin.utils.TempIncognitoManager
 import helium314.keyboard.latin.utils.addPinnedKey
 import helium314.keyboard.latin.utils.createToolbarKey
 import helium314.keyboard.latin.utils.dpToPx
@@ -370,6 +372,10 @@ class SuggestionStripView(context: Context, attrs: AttributeSet?, defStyle: Int)
             return true
         }
         AudioAndHapticFeedbackManager.getInstance().performHapticFeedback(this, HapticEvent.KEY_LONG_PRESS)
+        if (view === toolbarExpandKey) {
+            onLongClickToolbarExpandKey()
+            return true
+        }
         return if (view is TextView && wordViews.contains(view)) {
             onLongClickSuggestion(view)
         } else {
@@ -378,6 +384,31 @@ class SuggestionStripView(context: Context, attrs: AttributeSet?, defStyle: Int)
     }
 
     // actually private stuff
+
+    private fun onLongClickToolbarExpandKey() {
+        val settings = Settings.getInstance()
+        val settingsValues = Settings.getValues()
+        val isUserIncognito = settings.isAlwaysIncognitoMode || TempIncognitoManager.isActive
+        if (settingsValues.mIncognitoModeEnabled && !isUserIncognito) {
+            Toast.makeText(context, R.string.incognito_enforced_by_app, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (::listener.isInitialized) {
+            listener.onCodeInput(
+                KeyCode.TOGGLE_INCOGNITO_MODE,
+                Constants.SUGGESTION_STRIP_COORDINATE,
+                Constants.SUGGESTION_STRIP_COORDINATE,
+                false
+            )
+        } else {
+            val wasTempActive = TempIncognitoManager.isActive
+            TempIncognitoManager.onKeyboardClosed()
+            if (!wasTempActive) {
+                settings.toggleAlwaysIncognitoMode()
+            }
+            postDelayed({ updateKeys() }, 10)
+        }
+    }
 
     private fun onLongClickToolbarKey(view: View) {
         val tag = view.tag as? ToolbarKey ?: return
@@ -583,6 +614,9 @@ class SuggestionStripView(context: Context, attrs: AttributeSet?, defStyle: Int)
         }
 
         toolbarExpandKey.setOnClickListener(if (!toolbarIsExpandable) null else this)
+        toolbarExpandKey.isClickable = toolbarIsExpandable
+        toolbarExpandKey.setOnLongClickListener(if (toolbarExpandKey.isVisible) this else null)
+        toolbarExpandKey.isLongClickable = toolbarExpandKey.isVisible
         inputRootView?.let { FloatingKeyboardUtils.setupChevronDrag(toolbarExpandKey, it) }
         pinnedKeys.visibility = suggestionsStrip.visibility
         isExternalSuggestionVisible = false

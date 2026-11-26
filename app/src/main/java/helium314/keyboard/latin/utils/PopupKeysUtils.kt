@@ -81,13 +81,7 @@ private fun getHintText(popupSet: PopupSet<*>?, params: KeyboardParams, label: S
         when (type) {
             POPUP_KEYS_NUMBER -> popupSet?.numberLabel?.let { hintLabel = it }
             POPUP_KEYS_LAYOUT -> popupSet?.getPopupKeyLabels(params)?.let { hintLabel = it.firstOrNull() }
-            POPUP_KEYS_SYMBOLS -> popupSet?.symbol?.let { symbol ->
-                hintLabel = if (params.mId.element.isAlphabet && label.equals("w", ignoreCase = true) && symbol == "/") {
-                    popupSet.getPopupKeyLabels(params)?.firstOrNull()?.takeIf { it == "\\" } ?: symbol
-                } else {
-                    symbol
-                }
-            }
+            POPUP_KEYS_SYMBOLS -> popupSet?.symbol?.let { hintLabel = it }
             POPUP_KEYS_LANGUAGE -> params.mLocaleKeyboardInfos.getPopupKeys(label)?.let { hintLabel = it.firstOrNull() }
             POPUP_KEYS_LANGUAGE_PRIORITY -> params.mLocaleKeyboardInfos.getPriorityPopupKeys(label)?.let { hintLabel = it.firstOrNull() }
         }

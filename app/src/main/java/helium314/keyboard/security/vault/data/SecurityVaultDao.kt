@@ -7,6 +7,7 @@ import android.database.Cursor
 import androidx.core.database.sqlite.transaction
 import helium314.keyboard.latin.utils.LogCatcher
 import java.io.File
+import java.util.UUID
 
 /**
  * Thread-safe Data Access Object for the Security Vault sandbox database.
@@ -54,13 +55,21 @@ class SecurityVaultDao private constructor(
                 put(SecurityVaultDatabase.COLUMN_GROUP_NAME, group.name)
                 put(SecurityVaultDatabase.COLUMN_GROUP_ICON_ID, group.iconId)
             }
-            val rowId = dbHelper.writableDatabase.insertWithOnConflict(
-                SecurityVaultDatabase.TABLE_GROUPS,
-                null,
-                cv,
-                android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE
-            )
-            val success = rowId != -1L
+            var success = false
+            dbHelper.writableDatabase.transaction {
+                // UPDATE first to avoid SQLite CONFLICT_REPLACE delete+insert triggering ON DELETE CASCADE on vault_entries.
+                val updatedRows = update(
+                    SecurityVaultDatabase.TABLE_GROUPS,
+                    cv,
+                    "${SecurityVaultDatabase.COLUMN_GROUP_UUID} = ?",
+                    arrayOf(group.groupUuid)
+                )
+                success = if (updatedRows > 0) {
+                    true
+                } else {
+                    insert(SecurityVaultDatabase.TABLE_GROUPS, null, cv) != -1L
+                }
+            }
             if (success) notifyDataChanged()
             return success
         } catch (t: Throwable) {
@@ -69,10 +78,81 @@ class SecurityVaultDao private constructor(
         }
     }
 
-    fun deleteGroup(groupUuid: String): Boolean = synchronized(this) {
+    fun ensureRootGroup(defaultName: String = DEFAULT_ROOT_NAME): VaultGroupEntity = synchronized(this) {
+        val existingGroups = getAllGroups()
+        if (existingGroups.isNotEmpty()) {
+            existingGroups.firstOrNull { it.parentGroupUuid == null }?.let { return it }
+            // Heal orphan hierarchy by attaching dangling groups under a single canonical root.
+            val groupIds = existingGroups.mapTo(HashSet()) { it.groupUuid }
+            val healedRoot = VaultGroupEntity(
+                groupUuid = UUID.randomUUID().toString(),
+                parentGroupUuid = null,
+                name = defaultName,
+                iconId = 0
+            )
+            dbHelper.writableDatabase.transaction {
+                val rootCv = ContentValues().apply {
+                    put(SecurityVaultDatabase.COLUMN_GROUP_UUID, healedRoot.groupUuid)
+                    putNull(SecurityVaultDatabase.COLUMN_PARENT_GROUP_UUID)
+                    put(SecurityVaultDatabase.COLUMN_GROUP_NAME, healedRoot.name)
+                    put(SecurityVaultDatabase.COLUMN_GROUP_ICON_ID, healedRoot.iconId)
+                }
+                insert(SecurityVaultDatabase.TABLE_GROUPS, null, rootCv)
+                for (group in existingGroups) {
+                    if (group.parentGroupUuid !in groupIds) {
+                        val parentCv = ContentValues().apply {
+                            put(SecurityVaultDatabase.COLUMN_PARENT_GROUP_UUID, healedRoot.groupUuid)
+                        }
+                        update(
+                            SecurityVaultDatabase.TABLE_GROUPS,
+                            parentCv,
+                            "${SecurityVaultDatabase.COLUMN_GROUP_UUID} = ?",
+                            arrayOf(group.groupUuid)
+                        )
+                    }
+                }
+            }
+            notifyDataChanged()
+            return healedRoot
+        }
+
+        val root = VaultGroupEntity(
+            groupUuid = UUID.randomUUID().toString(),
+            parentGroupUuid = null,
+            name = defaultName,
+            iconId = 0
+        )
+        insertOrUpdateGroup(root)
+        return root
+    }
+
+    fun createFolder(name: String, parentGroupUuid: String?): VaultGroupEntity? = synchronized(this) {
+        val trimmedName = name.trim()
+        if (trimmedName.isEmpty()) return null
+        val resolvedParentUuid = if (!parentGroupUuid.isNullOrBlank() && getGroup(parentGroupUuid) != null) {
+            parentGroupUuid
+        } else {
+            ensureRootGroup().groupUuid
+        }
+        val folder = VaultGroupEntity(
+            groupUuid = UUID.randomUUID().toString(),
+            parentGroupUuid = resolvedParentUuid,
+            name = trimmedName,
+            iconId = 0
+        )
+        return if (insertOrUpdateGroup(folder)) folder else null
+    }
+
+    fun renameGroup(groupUuid: String, newName: String): Boolean = synchronized(this) {
+        val trimmedName = newName.trim()
+        if (trimmedName.isEmpty()) return false
         try {
-            val rows = dbHelper.writableDatabase.delete(
+            val cv = ContentValues().apply {
+                put(SecurityVaultDatabase.COLUMN_GROUP_NAME, trimmedName)
+            }
+            val rows = dbHelper.writableDatabase.update(
                 SecurityVaultDatabase.TABLE_GROUPS,
+                cv,
                 "${SecurityVaultDatabase.COLUMN_GROUP_UUID} = ?",
                 arrayOf(groupUuid)
             )
@@ -80,8 +160,204 @@ class SecurityVaultDao private constructor(
             if (success) notifyDataChanged()
             return success
         } catch (t: Throwable) {
+            LogCatcher.log('E', TAG, "renameGroup error: ${t.message}", t)
+            return false
+        }
+    }
+
+    fun getDescendantGroupUuids(
+        rootGroupUuids: Set<String>,
+        allGroups: List<VaultGroupEntity> = getAllGroups()
+    ): Set<String> {
+        if (rootGroupUuids.isEmpty()) return emptySet()
+        val childrenByParent = allGroups.groupBy { it.parentGroupUuid }
+        val descendants = LinkedHashSet<String>()
+        val queue = ArrayDeque<String>()
+        rootGroupUuids.forEach { queue.addLast(it) }
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            for (child in childrenByParent[current].orEmpty()) {
+                if (child.groupUuid !in rootGroupUuids && descendants.add(child.groupUuid)) {
+                    queue.addLast(child.groupUuid)
+                }
+            }
+        }
+        return descendants
+    }
+
+    fun moveItems(
+        entryUuids: Set<String>,
+        groupUuids: Set<String>,
+        targetGroupUuid: String
+    ): Boolean = synchronized(this) {
+        if (entryUuids.isEmpty() && groupUuids.isEmpty()) return false
+        try {
+            if (getGroup(targetGroupUuid) == null) {
+                LogCatcher.log('W', TAG, "moveItems aborted: target group missing")
+                return false
+            }
+            val allGroups = getAllGroups()
+            val groupMap = allGroups.associateBy { it.groupUuid }
+            // Never allow moving a canonical root group inside another folder.
+            if (groupUuids.any { groupMap[it]?.parentGroupUuid == null }) {
+                LogCatcher.log('W', TAG, "moveItems aborted: cannot move root group")
+                return false
+            }
+            val descendants = getDescendantGroupUuids(groupUuids, allGroups)
+            if (targetGroupUuid in groupUuids || targetGroupUuid in descendants) {
+                LogCatcher.log('W', TAG, "moveItems aborted: cyclic folder move rejected")
+                return false
+            }
+
+            val now = System.currentTimeMillis()
+            var movedCount = 0
+            dbHelper.writableDatabase.transaction {
+                for (groupUuid in groupUuids) {
+                    val cv = ContentValues().apply {
+                        put(SecurityVaultDatabase.COLUMN_PARENT_GROUP_UUID, targetGroupUuid)
+                    }
+                    movedCount += update(
+                        SecurityVaultDatabase.TABLE_GROUPS,
+                        cv,
+                        "${SecurityVaultDatabase.COLUMN_GROUP_UUID} = ?",
+                        arrayOf(groupUuid)
+                    )
+                }
+                for (entryUuid in entryUuids) {
+                    val cv = ContentValues().apply {
+                        put(SecurityVaultDatabase.COLUMN_ENTRY_GROUP_UUID, targetGroupUuid)
+                        put(SecurityVaultDatabase.COLUMN_ENTRY_UPDATED_AT, now)
+                    }
+                    movedCount += update(
+                        SecurityVaultDatabase.TABLE_ENTRIES,
+                        cv,
+                        "${SecurityVaultDatabase.COLUMN_ENTRY_UUID} = ?",
+                        arrayOf(entryUuid)
+                    )
+                }
+            }
+            val success = movedCount > 0
+            if (success) notifyDataChanged()
+            return success
+        } catch (t: Throwable) {
+            LogCatcher.log('E', TAG, "moveItems error: ${t.message}", t)
+            return false
+        }
+    }
+
+    fun deleteItems(
+        entryUuids: Set<String>,
+        groupUuids: Set<String>
+    ): Boolean = synchronized(this) {
+        if (entryUuids.isEmpty() && groupUuids.isEmpty()) return false
+        try {
+            val allGroups = getAllGroups()
+            val groupMap = allGroups.associateBy { it.groupUuid }
+            val nonRootGroupUuids = groupUuids.filterTo(LinkedHashSet()) { uuid ->
+                val g = groupMap[uuid]
+                g != null && g.parentGroupUuid != null
+            }
+            return deleteGroupsAndEntriesInternal(nonRootGroupUuids, entryUuids, allGroups)
+        } catch (t: Throwable) {
+            LogCatcher.log('E', TAG, "deleteItems error: ${t.message}", t)
+            return false
+        }
+    }
+
+    fun deleteGroup(groupUuid: String): Boolean = synchronized(this) {
+        try {
+            val allGroups = getAllGroups()
+            if (allGroups.none { it.groupUuid == groupUuid }) return false
+            return deleteGroupsAndEntriesInternal(setOf(groupUuid), emptySet(), allGroups)
+        } catch (t: Throwable) {
             LogCatcher.log('E', TAG, "deleteGroup error: ${t.message}", t)
             return false
+        }
+    }
+
+    private fun deleteGroupsAndEntriesInternal(
+        rootGroupsToDelete: Set<String>,
+        directEntriesToDelete: Set<String>,
+        allGroups: List<VaultGroupEntity>
+    ): Boolean {
+        val groupsToDelete = LinkedHashSet<String>(rootGroupsToDelete).apply {
+            addAll(getDescendantGroupUuids(rootGroupsToDelete, allGroups))
+        }
+        val entriesToDelete = LinkedHashSet<String>(directEntriesToDelete)
+        if (groupsToDelete.isNotEmpty()) {
+            val allEntries = getAllEntries()
+            for (entry in allEntries) {
+                if (entry.groupUuid in groupsToDelete) {
+                    entriesToDelete.add(entry.entryUuid)
+                }
+            }
+        }
+        if (groupsToDelete.isEmpty() && entriesToDelete.isEmpty()) return false
+
+        val attachmentUuidsToDelete = collectAttachmentUuidsForEntries(entriesToDelete)
+        var deletedRows = 0
+        dbHelper.writableDatabase.transaction {
+            for (chunk in entriesToDelete.chunked(400)) {
+                val placeholders = chunk.joinToString(",") { "?" }
+                val args = chunk.toTypedArray()
+                delete(
+                    SecurityVaultDatabase.TABLE_ATTACHMENTS,
+                    "${SecurityVaultDatabase.COLUMN_ATTACHMENT_ENTRY_UUID} IN ($placeholders)",
+                    args
+                )
+                deletedRows += delete(
+                    SecurityVaultDatabase.TABLE_ENTRIES,
+                    "${SecurityVaultDatabase.COLUMN_ENTRY_UUID} IN ($placeholders)",
+                    args
+                )
+            }
+            for (chunk in groupsToDelete.chunked(400)) {
+                val placeholders = chunk.joinToString(",") { "?" }
+                deletedRows += delete(
+                    SecurityVaultDatabase.TABLE_GROUPS,
+                    "${SecurityVaultDatabase.COLUMN_GROUP_UUID} IN ($placeholders)",
+                    chunk.toTypedArray()
+                )
+            }
+        }
+        deleteAttachmentFiles(attachmentUuidsToDelete)
+        val success = deletedRows > 0
+        if (success) notifyDataChanged()
+        return success
+    }
+
+    private fun collectAttachmentUuidsForEntries(entryUuids: Set<String>): List<String> {
+        if (entryUuids.isEmpty()) return emptyList()
+        val result = mutableListOf<String>()
+        for (chunk in entryUuids.chunked(400)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            dbHelper.readableDatabase.query(
+                SecurityVaultDatabase.TABLE_ATTACHMENTS,
+                arrayOf(SecurityVaultDatabase.COLUMN_ATTACHMENT_UUID),
+                "${SecurityVaultDatabase.COLUMN_ATTACHMENT_ENTRY_UUID} IN ($placeholders)",
+                chunk.toTypedArray(),
+                null,
+                null,
+                null
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    result.add(cursor.getString(0))
+                }
+            }
+        }
+        return result
+    }
+
+    private fun deleteAttachmentFiles(attachmentUuids: List<String>) {
+        if (attachmentUuids.isEmpty()) return
+        val dir = getAttachmentsDir()
+        for (attUuid in attachmentUuids) {
+            try {
+                val file = File(dir, "$attUuid.bin")
+                if (file.exists()) file.delete()
+            } catch (e: Exception) {
+                LogCatcher.log('W', TAG, "Failed to delete attachment file $attUuid: ${e.message}")
+            }
         }
     }
 
@@ -187,13 +463,21 @@ class SecurityVaultDao private constructor(
                 put(SecurityVaultDatabase.COLUMN_ENTRY_CUSTOM_FIELDS, entry.customFieldsJson)
                 put(SecurityVaultDatabase.COLUMN_ENTRY_UPDATED_AT, entry.updatedAt)
             }
-            val rowId = dbHelper.writableDatabase.insertWithOnConflict(
-                SecurityVaultDatabase.TABLE_ENTRIES,
-                null,
-                cv,
-                android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE
-            )
-            val success = rowId != -1L
+            var success = false
+            dbHelper.writableDatabase.transaction {
+                // UPDATE first to avoid SQLite CONFLICT_REPLACE delete+insert triggering ON DELETE CASCADE on vault_attachments.
+                val updatedRows = update(
+                    SecurityVaultDatabase.TABLE_ENTRIES,
+                    cv,
+                    "${SecurityVaultDatabase.COLUMN_ENTRY_UUID} = ?",
+                    arrayOf(entry.entryUuid)
+                )
+                success = if (updatedRows > 0) {
+                    true
+                } else {
+                    insert(SecurityVaultDatabase.TABLE_ENTRIES, null, cv) != -1L
+                }
+            }
             if (success) notifyDataChanged()
             return success
         } catch (t: Throwable) {
@@ -204,16 +488,21 @@ class SecurityVaultDao private constructor(
 
     fun deleteEntry(entryUuid: String): Boolean = synchronized(this) {
         try {
-            dbHelper.writableDatabase.delete(
-                SecurityVaultDatabase.TABLE_ATTACHMENTS,
-                "${SecurityVaultDatabase.COLUMN_ATTACHMENT_ENTRY_UUID} = ?",
-                arrayOf(entryUuid)
-            )
-            val rows = dbHelper.writableDatabase.delete(
-                SecurityVaultDatabase.TABLE_ENTRIES,
-                "${SecurityVaultDatabase.COLUMN_ENTRY_UUID} = ?",
-                arrayOf(entryUuid)
-            )
+            val attachmentUuids = collectAttachmentUuidsForEntries(setOf(entryUuid))
+            var rows = 0
+            dbHelper.writableDatabase.transaction {
+                delete(
+                    SecurityVaultDatabase.TABLE_ATTACHMENTS,
+                    "${SecurityVaultDatabase.COLUMN_ATTACHMENT_ENTRY_UUID} = ?",
+                    arrayOf(entryUuid)
+                )
+                rows = delete(
+                    SecurityVaultDatabase.TABLE_ENTRIES,
+                    "${SecurityVaultDatabase.COLUMN_ENTRY_UUID} = ?",
+                    arrayOf(entryUuid)
+                )
+            }
+            deleteAttachmentFiles(attachmentUuids)
             val success = rows > 0
             if (success) notifyDataChanged()
             return success
@@ -613,6 +902,7 @@ class SecurityVaultDao private constructor(
 
     companion object {
         private const val TAG = "SecurityVaultDao"
+        const val DEFAULT_ROOT_NAME = "Vault"
 
         @Volatile
         private var instance: SecurityVaultDao? = null

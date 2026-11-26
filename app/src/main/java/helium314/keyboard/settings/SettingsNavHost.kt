@@ -2,6 +2,7 @@
 package helium314.keyboard.settings
 
 import android.app.Activity
+import android.net.Uri
 import android.view.WindowManager
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInHorizontally
@@ -17,10 +18,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import helium314.keyboard.security.VaultSessionManager
 import helium314.keyboard.latin.common.LocaleUtils.constructLocale
 import helium314.keyboard.latin.settings.SettingsSubtype.Companion.toSettingsSubtype
@@ -161,21 +164,45 @@ fun SettingsNavHost(
         }
         composable(SettingsDestination.KdbxEntries) {
             KdbxEntriesScreen(
-                onClickAddEntry = { navController.navigate(SettingsDestination.KdbxEntryEditor) },
-                onClickEditEntry = { uuid -> navController.navigate(SettingsDestination.KdbxEntryEditor + "?uuid=$uuid") },
+                onClickAddEntry = { groupUuid ->
+                    val route = if (groupUuid.isNullOrBlank()) {
+                        SettingsDestination.KdbxEntryEditor
+                    } else {
+                        "${SettingsDestination.KdbxEntryEditor}?groupUuid=${Uri.encode(groupUuid)}"
+                    }
+                    navController.navigate(route)
+                },
+                onClickEditEntry = { uuid ->
+                    navController.navigate("${SettingsDestination.KdbxEntryEditor}?uuid=${Uri.encode(uuid)}")
+                },
                 onClickBack = ::goBack
             )
         }
         composable(SettingsDestination.KdbxEntryEditor) {
             KdbxEntryEditorScreen(
                 entryUuid = null,
+                initialGroupUuid = null,
                 onClickBack = ::goBack
             )
         }
-        composable(SettingsDestination.KdbxEntryEditor + "?uuid={uuid}") { backStackEntry ->
-            val uuid = backStackEntry.arguments?.getString("uuid")
+        composable(
+            route = "${SettingsDestination.KdbxEntryEditor}?uuid={uuid}&groupUuid={groupUuid}",
+            arguments = listOf(
+                navArgument("uuid") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                },
+                navArgument("groupUuid") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                }
+            )
+        ) { backStackEntry ->
             KdbxEntryEditorScreen(
-                entryUuid = uuid,
+                entryUuid = backStackEntry.arguments?.getString("uuid"),
+                initialGroupUuid = backStackEntry.arguments?.getString("groupUuid"),
                 onClickBack = ::goBack
             )
         }

@@ -52,7 +52,7 @@ class KeyboardHintsAndNumberRowTest {
     }
 
     @Test
-    fun qwertyAlphabet_wKeyCornerHintIsBackslashAndPopupPreservesSlashAndBackslash() {
+    fun qwertyAlphabet_wKeyCornerHintIsSlashAndPopupPreservesSlashAndBackslash() {
         reloadSettings()
         listOf(
             KeyboardElement.ALPHABET,
@@ -62,7 +62,7 @@ class KeyboardHintsAndNumberRowTest {
             val kb = buildKeyboard(element, numberRowEnabled = true)
             val wKey = kb.sortedKeys.firstOrNull { it.label.equals("w", ignoreCase = true) }
             assertNotNull(wKey, "Expected w key in $element")
-            assertEquals("\\", wKey.hintLabel, "Expected backslash corner hint on w key in $element")
+            assertEquals("/", wKey.hintLabel, "Expected forward-slash corner hint on w key in $element")
             val popupLabels = wKey.popupKeys?.mapNotNull { it.mLabel } ?: emptyList()
             assertTrue("/" in popupLabels, "Expected / in w popup keys in $element: $popupLabels")
             assertTrue("\\" in popupLabels, "Expected \\ in w popup keys in $element: $popupLabels")
@@ -70,7 +70,7 @@ class KeyboardHintsAndNumberRowTest {
     }
 
     @Test
-    fun qwertyAlphabet_wKeyCornerHintRemainsBackslashWhenSymbolsHintPrecedesOrReplacesLayout() {
+    fun qwertyAlphabet_wKeyCornerHintRemainsSlashWhenSymbolsHintPrecedesOrReplacesLayout() {
         // Case 1: Symbols hint comes before layout hint
         val symbolsFirstHints = listOf(
             "symbols" + Separators.KV + true,
@@ -83,7 +83,7 @@ class KeyboardHintsAndNumberRowTest {
         val kb1 = buildKeyboard(KeyboardElement.ALPHABET, numberRowEnabled = true)
         val wKey1 = kb1.sortedKeys.first { it.label == "w" }
         val eKey1 = kb1.sortedKeys.first { it.label == "e" }
-        assertEquals("\\", wKey1.hintLabel)
+        assertEquals("/", wKey1.hintLabel)
         assertEquals("|", eKey1.hintLabel)
 
         // Case 2: Layout hint disabled in hint order, only symbols enabled
@@ -96,7 +96,7 @@ class KeyboardHintsAndNumberRowTest {
 
         val kb2 = buildKeyboard(KeyboardElement.ALPHABET, numberRowEnabled = true)
         val wKey2 = kb2.sortedKeys.first { it.label == "w" }
-        assertEquals("\\", wKey2.hintLabel)
+        assertEquals("/", wKey2.hintLabel)
 
         // Case 3: Layout popups disabled in popup order (drops layout from hint order), symbols enabled
         val noLayoutOrder = POPUP_KEYS_ORDER_DEFAULT.replace(
@@ -111,7 +111,7 @@ class KeyboardHintsAndNumberRowTest {
 
         val kb3 = buildKeyboard(KeyboardElement.ALPHABET, numberRowEnabled = true)
         val wKey3 = kb3.sortedKeys.first { it.label == "w" }
-        assertEquals("\\", wKey3.hintLabel)
+        assertEquals("/", wKey3.hintLabel)
     }
 
     @Test
