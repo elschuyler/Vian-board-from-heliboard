@@ -284,3 +284,27 @@
   - **Not tested locally**: Compose UI touch/long-press gestures, Speed-Dial scrim/FAB animations, and on-device keyboard `w` key rendering / popup selection (not executed on an emulator or physical device locally; requires GitHub Actions CI APK build & device install).
 - **Deviation from requested**: None.
 - **Known issue or follow-up needed**: Pre-existing `debug.keystore.base64`, `.build-outputs/app-debug.apk`, and fallback `"android"`/`"androiddebugkey"` strings in `app/build.gradle.kts` remain in the workspace outside scope (tracked in Security Findings). Verify Security Vault drill-down/folder CRUD/CAB flows and `w` key `/` hint + `/ \` popups on device once built via GitHub Actions CI.
+
+### Receipt 008-09
+- **Timestamp**: 2026-11-27T00:30:00-08:00
+- **Requested**:
+  - Fix the runtime crash when opening **Settings -> Security Vault -> KDBX Vault Entries** (`IllegalArgumentException: Only VectorDrawables and rasterized asset types are supported ex. PNG, JPG, WEBP` on `ic_arrow_right_rounded`) using **Option 1** (mirror `<vector>` `ic_arrow_left_rounded` via `Modifier.scale` in Compose instead of `RotateDrawable` `ic_arrow_right_rounded`, plus add a Robolectric drawable regression test).
+- **Exact files touched**:
+  - `app/src/main/java/helium314/keyboard/settings/screens/KdbxEntriesComponents.kt`
+  - `app/src/main/java/helium314/keyboard/settings/screens/KdbxEntryEditorScreen.kt`
+  - `app/src/test/java/helium314/keyboard/SecurityVaultManagementTest.kt`
+  - `BLUEPRINT.md`
+  - `receipts/RECEIPTS_008.md`
+  - Deleted auto-generated `debug.keystore` after final Gradle/compile runs
+- **What was actually done**:
+  1. Replaced `painterResource(R.drawable.ic_arrow_right_rounded)` in `VaultBreadcrumbBar` and `VaultFolderCard` (`KdbxEntriesComponents.kt`) and in `entry_editor_folder_selector` (`KdbxEntryEditorScreen.kt`) with `painterResource(R.drawable.ic_arrow_left_rounded)` mirrored horizontally in LTR via `Modifier.scale(if (LocalLayoutDirection.current == LayoutDirection.Ltr) -1f else 1f, 1f)`, matching `NextScreenIcon()` in `Icons.kt`. Left `ic_arrow_right_rounded.xml` and `ic_arrow_right.xml` intact for View callers (`KeyboardIconsSet.kt`, `strip_container.xml`).
+  2. Verified via repo-wide Python scan across all 64 non-vector XML drawables and every `.kt` `painterResource(...)` call in `app/src/main/java/` that `0` Compose `painterResource(...)` callers reference non-vector XMLs.
+  3. Added `vaultComposeUiDrawables_areAllVectorOrBitmapForPainterResource()` in `SecurityVaultManagementTest.kt` asserting `ic_arrow_right_rounded` inflates as `RotateDrawable` and all 16 Security Vault UI drawables inflate as `VectorDrawable` or `BitmapDrawable`.
+- **How it was verified**:
+  - Local Gradle/Robolectric/JVM/R8/lintVital/applet verification only:
+    - **100/100 tests PASSED** (`0` failures, `0` errors, `0` skipped) across **19 suites** (`BackupCryptoTest` [7], `ChevronIncognitoToggleTest` [5], `DesktopShortcutsTest` [6], `InputTest` [6], `KdbxAttachmentTest` [1], `KeySpecParserTest` [2], `KeyboardHintsAndNumberRowTest` [4], `LayoutTest` [1], `LiteDictionaryDropTest` [1], `PrivacyVaultPillTest` [6], `SaveGestureDataTest` [3], `SecurityVaultManagementTest` [6], `SpellCheckerTest` [2], `StabilizationHardeningTest` [9], `StabilizationRegressionTest` [11], `SubtypeTest` [2], `VaultLockoutTest` [7], `VoiceActionsTest` [11], `WhisperWorkerSplitTest` [10]).
+    - `gradle :app:assembleMinifiedDebug :app:lintVitalMinifiedDebug --no-daemon` built `app-minifiedDebug.apk` (6.5 MB) and completed `lintVitalMinifiedDebug` (`BUILD SUCCESSFUL`).
+    - `compile_applet` passed (`Build succeeded - the applet is compiled`).
+  - **Not tested locally**: Live Compose UI rendering of `KdbxEntriesScreen` / `KdbxEntryEditorScreen` on hardware or emulator (not executed locally; awaits GitHub Actions CI APK build & on-device install).
+- **Deviation from requested**: None.
+- **Known issue or follow-up needed**: Pre-existing `debug.keystore.base64`, `.build-outputs/app-debug.apk`, and fallback `"android"`/`"androiddebugkey"` strings in `app/build.gradle.kts` remain in the workspace outside scope (tracked in Security Findings). Verify Security Vault entries screen, subfolder breadcrumbs, and entry editor folder selector on physical device after GitHub Actions CI build.

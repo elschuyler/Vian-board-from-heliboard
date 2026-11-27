@@ -1650,3 +1650,13 @@ Vianboard is a fully customizable, privacy-conscious offline Android keyboard ap
     - **Verification & Cleanup (`SecurityVaultManagementTest.kt`)**:
       - Verified **99/99** unit/Robolectric tests (`0` failures, `0` errors, `0` skipped) across **19 suites** (`BackupCryptoTest` [7], `ChevronIncognitoToggleTest` [5], `DesktopShortcutsTest` [6], `InputTest` [6], `KdbxAttachmentTest` [1], `KeySpecParserTest` [2], `KeyboardHintsAndNumberRowTest` [4], `LayoutTest` [1], `LiteDictionaryDropTest` [1], `PrivacyVaultPillTest` [6], `SaveGestureDataTest` [3], `SecurityVaultManagementTest` [5], `SpellCheckerTest` [2], `StabilizationHardeningTest` [9], `StabilizationRegressionTest` [11], `SubtypeTest` [2], `VaultLockoutTest` [7], `VoiceActionsTest` [11], `WhisperWorkerSplitTest` [10]), `:app:assembleMinifiedDebug`, `:app:lintVitalMinifiedDebug`, and `compile_applet`. Removed auto-generated `/debug.keystore`.
 
+- **2026-11-27**: Completed Phase 121 (Security Vault Compose `RotateDrawable` Crash Fix — Option 1):
+    - **Root Cause**: Jetpack Compose `painterResource(...)` only supports `<vector>` drawables and raster images (`PNG`/`JPG`/`WEBP`). `ic_arrow_right_rounded.xml` is a `<rotate android:fromDegrees="180" android:drawable="@drawable/ic_arrow_left_rounded">` wrapper (`RotateDrawable`), causing `IllegalArgumentException` when opening **Settings -> Security Vault -> KDBX Vault Entries** (`VaultFolderCard` -> `KdbxEntriesComponentsKt`).
+    - **Fix (`KdbxEntriesComponents.kt`, `KdbxEntryEditorScreen.kt`)**:
+      - Replaced all 3 Compose `painterResource(R.drawable.ic_arrow_right_rounded)` calls (`VaultBreadcrumbBar`, `VaultFolderCard`, and `KdbxEntryEditorScreen` `entry_editor_folder_selector`) with vector `painterResource(R.drawable.ic_arrow_left_rounded)` mirrored horizontally in LTR via `Modifier.scale(if (LocalLayoutDirection.current == LayoutDirection.Ltr) -1f else 1f, 1f)`.
+      - Left `ic_arrow_right_rounded.xml` and `ic_arrow_right.xml` untouched for keyboard View consumers (`KeyboardIconsSet.kt`, `strip_container.xml`).
+      - Confirmed `0` remaining `painterResource(...)` calls referencing non-vector XMLs across `app/src/main/java/`.
+    - **Verification & Cleanup (`SecurityVaultManagementTest.kt`)**:
+      - Added `vaultComposeUiDrawables_areAllVectorOrBitmapForPainterResource()` verifying `ic_arrow_right_rounded` inflates as `RotateDrawable` and all 16 Security Vault Compose UI drawables inflate as `VectorDrawable` or `BitmapDrawable`.
+      - Verified **100/100** unit/Robolectric tests (`0` failures, `0` errors, `0` skipped) across **19 suites** (`SecurityVaultManagementTest` [6]), `:app:assembleMinifiedDebug`, `:app:lintVitalMinifiedDebug`, and `compile_applet`. Removed auto-generated `/debug.keystore`.
+

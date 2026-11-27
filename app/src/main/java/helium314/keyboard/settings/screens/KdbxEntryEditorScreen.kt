@@ -54,8 +54,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.font.FontWeight
@@ -63,6 +65,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import helium314.keyboard.latin.R
@@ -399,11 +402,14 @@ fun KdbxEntryEditorScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                                val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
                                 Icon(
-                                    painter = painterResource(R.drawable.ic_arrow_right_rounded),
+                                    painter = painterResource(R.drawable.ic_arrow_left_rounded),
                                     contentDescription = stringResource(R.string.vault_editor_pick_folder_title),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .scale(if (isLtr) -1f else 1f, 1f)
                                 )
                             }
                         }

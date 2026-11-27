@@ -45,12 +45,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import helium314.keyboard.latin.R
@@ -88,13 +91,15 @@ internal fun VaultBreadcrumbBar(
         itemsIndexed(breadcrumbs, key = { _, group -> group.groupUuid }) { index, group ->
             val isCurrent = index == breadcrumbs.lastIndex
             if (index > 0) {
+                val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
                 Icon(
-                    painter = painterResource(R.drawable.ic_arrow_right_rounded),
+                    painter = painterResource(R.drawable.ic_arrow_left_rounded),
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
                         .size(16.dp)
                         .padding(horizontal = 1.dp)
+                        .scale(if (isLtr) -1f else 1f, 1f)
                 )
             }
             Surface(
@@ -231,11 +236,14 @@ internal fun VaultFolderCard(
                     modifier = Modifier.testTag("vault_folder_checkbox_${group.groupUuid}")
                 )
             } else {
+                val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
                 Icon(
-                    painter = painterResource(R.drawable.ic_arrow_right_rounded),
+                    painter = painterResource(R.drawable.ic_arrow_left_rounded),
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier
+                        .size(20.dp)
+                        .scale(if (isLtr) -1f else 1f, 1f)
                 )
             }
         }

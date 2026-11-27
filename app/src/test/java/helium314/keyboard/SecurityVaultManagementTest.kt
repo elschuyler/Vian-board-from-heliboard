@@ -2,10 +2,15 @@
 package helium314.keyboard
 
 import android.content.Context
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.RotateDrawable
+import android.graphics.drawable.VectorDrawable
 import android.net.Uri
+import androidx.core.content.ContextCompat
 import androidx.test.core.app.ApplicationProvider
 import app.keemobile.kotpass.database.KeePassDatabase
 import app.keemobile.kotpass.database.decode
+import helium314.keyboard.latin.R
 import helium314.keyboard.security.vault.data.SecurityVaultDao
 import helium314.keyboard.security.vault.data.VaultAttachmentEntity
 import helium314.keyboard.security.vault.data.VaultEntryEntity
@@ -211,6 +216,44 @@ class SecurityVaultManagementTest {
             assertEquals("AWS Console", cloudOut.entries.single().fields["Title"]?.content)
         } finally {
             exportFile.delete()
+        }
+    }
+
+    @Test
+    fun vaultComposeUiDrawables_areAllVectorOrBitmapForPainterResource() {
+        // Guard against RotateDrawable/LayerDrawable regressions in Compose painterResource(...)
+        val rotateDrawable = ContextCompat.getDrawable(context, R.drawable.ic_arrow_right_rounded)
+        assertTrue(
+            rotateDrawable is RotateDrawable,
+            "ic_arrow_right_rounded is a RotateDrawable; Compose UI must mirror vector ic_arrow_left_rounded instead"
+        )
+
+        val vaultUiDrawables = listOf(
+            R.drawable.ic_arrow_left_rounded,
+            R.drawable.ic_arrow_back,
+            R.drawable.ic_close,
+            R.drawable.ic_folder,
+            R.drawable.ic_setup_check,
+            R.drawable.ic_vpn_key,
+            R.drawable.ic_plus,
+            R.drawable.ic_edit,
+            R.drawable.ic_bin_rounded,
+            R.drawable.ic_select_all_rounded,
+            R.drawable.ic_drive_file_move,
+            R.drawable.ic_dpad_up_rounded,
+            R.drawable.sym_keyboard_search_lxx,
+            R.drawable.ic_link,
+            R.drawable.ic_attachment,
+            R.drawable.ic_lock
+        )
+        for (resId in vaultUiDrawables) {
+            val drawable = ContextCompat.getDrawable(context, resId)
+            val name = context.resources.getResourceEntryName(resId)
+            assertNotNull(drawable, "Drawable $name failed to load")
+            assertTrue(
+                drawable is VectorDrawable || drawable is BitmapDrawable,
+                "Drawable $name (${drawable::class.java.simpleName}) is unsupported by Compose painterResource"
+            )
         }
     }
 }
