@@ -275,7 +275,11 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
         if (!isMemoryPressureTrimLevel(level, isActiveSession)) {
             return
         }
-        LogCatcher.w(TAG, "Pausing voice & trimming :voice worker onTrimMemory (level=$level)")
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+        val availMb = memInfo.availMem / (1024L * 1024L)
+        LogCatcher.w(TAG, "Pausing voice & trimming :voice worker onTrimMemory (level=$level, availMB=$availMb)")
         if (currentState == VoiceIpcProtocol.ServiceState.RECORDING) {
             pauseEngineOnFailure("Low memory", releasePipeline = false, releaseModel = true)
         } else {
@@ -391,7 +395,12 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
         notifyStateChanged(currentState)
         LogCatcher.markComponentActive(COMPONENT_NAME, "IPC Service", "Paused")
         if (triggerFinalInference) {
-            triggerInference()
+            triggerInference(releaseBufferAfter = true)
+        } else {
+            synchronized(bufferLock) {
+                audioBuffer = null
+                audioSampleCount = 0
+            }
         }
     }
 

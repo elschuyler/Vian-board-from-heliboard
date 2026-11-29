@@ -37,6 +37,7 @@ class WhisperWorkerService : Service() {
         Thread(r, "VianWhisperWorker").apply { isDaemon = true }
     }
     private val latestFinalGeneration = AtomicLong(0L)
+    private val sessionEpoch = AtomicLong(0L)
 
     override fun onBind(intent: Intent?): IBinder? {
         android.util.Log.i(TAG, "Bound to WhisperWorkerService (PID: ${android.os.Process.myPid()})")
@@ -44,6 +45,7 @@ class WhisperWorkerService : Service() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        sessionEpoch.incrementAndGet()
         android.util.Log.i(TAG, "Client unbound from WhisperWorkerService - releasing Whisper context")
         clientMessenger = null
         releaseEngineAsync()
@@ -59,13 +61,16 @@ class WhisperWorkerService : Service() {
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
         ) {
-            android.util.Log.w(TAG, "Trim memory in :voice worker (level=$level) - releasing Whisper context")
+            val msg = "Trim memory in :voice worker (level=$level) - releasing Whisper context"
+            android.util.Log.w(TAG, msg)
+            sendWorkerLog('W', TAG, msg)
             releaseEngineAsync()
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        sessionEpoch.incrementAndGet()
         workerHandler.removeCallbacksAndMessages(null)
         if (!inferenceExecutor.isShutdown) {
             try {
@@ -86,6 +91,7 @@ class WhisperWorkerService : Service() {
         when (msg.what) {
             VoiceIpcProtocol.WORKER_CMD_REGISTER -> {
                 clientMessenger = msg.replyTo
+                sendWorkerLog('I', TAG, "Worker registered in :voice (PID: ${android.os.Process.myPid()})")
             }
             VoiceIpcProtocol.WORKER_CMD_PREWARM -> {
                 val data = msg.data
@@ -124,6 +130,8 @@ class WhisperWorkerService : Service() {
                 )
             }
             VoiceIpcProtocol.WORKER_CMD_UNLOAD -> {
+                sessionEpoch.incrementAndGet()
+                sendWorkerLog('I', TAG, "Worker unloading Whisper context on client command")
                 releaseEngineAsync()
             }
         }
@@ -143,8 +151,12 @@ class WhisperWorkerService : Service() {
 
     private fun enqueuePrewarm(requestId: Long, modelPath: String?) {
         if (inferenceExecutor.isShutdown) return
+        val enqueueEpoch = sessionEpoch.get()
         try {
             inferenceExecutor.execute {
+                if (sessionEpoch.get() != enqueueEpoch || clientMessenger == null) {
+                    return@execute
+                }
                 val modelFile = resolveModelFile(modelPath)
                 if (modelFile == null || !modelFile.exists() || modelFile.length() <= 1024 * 1024) {
                     sendPrewarmResult(requestId, success = false, elapsedMs = 0L, modelName = modelFile?.name, errorMessage = null, nativeAvailable = WhisperEngine.isNativeAvailable())
@@ -155,11 +167,13 @@ class WhisperWorkerService : Service() {
                     return@execute
                 }
                 if (!WhisperEngine.isNativeAvailable()) {
+                    sendWorkerLog('W', "WhisperEngine", "libwhisper.so unavailable in :voice (raw audio mode)")
                     sendPrewarmResult(requestId, success = false, elapsedMs = 0L, modelName = modelFile.name, errorMessage = null, nativeAvailable = false)
                     return@execute
                 }
                 val memIssue = WhisperEngine.checkMemoryHeadroom(applicationContext, modelFile, requireModelOverhead = true)
                 if (memIssue != null) {
+                    sendWorkerLog('W', "WhisperEngine", "Prewarm skipped due to memory headroom: $memIssue")
                     whisperEngine.release()
                     sendPrewarmResult(requestId, success = false, elapsedMs = 0L, modelName = modelFile.name, errorMessage = memIssue, nativeAvailable = true)
                     return@execute
@@ -167,6 +181,9 @@ class WhisperWorkerService : Service() {
                 val startMs = System.currentTimeMillis()
                 val loaded = whisperEngine.loadModel(modelFile)
                 val elapsed = System.currentTimeMillis() - startMs
+                if (!loaded) {
+                    sendWorkerLog('W', "WhisperEngine", "Model load failed for ${modelFile.name}: ${whisperEngine.lastErrorDetail ?: "unknown"}")
+                }
                 sendPrewarmResult(
                     requestId = requestId,
                     success = loaded,
@@ -204,14 +221,21 @@ class WhisperWorkerService : Service() {
             sendTranscribeResult(requestId, generation, isFinal, null, 0L, 0f, "Engine stopped", WhisperEngine.isNativeAvailable())
             return
         }
+        val enqueueEpoch = sessionEpoch.get()
         try {
             inferenceExecutor.execute {
                 var rawText: String? = null
                 var elapsedMs = 0L
                 var rtf = 0f
                 var errorMessage: String? = null
+                var cancelledBySession = false
                 val nativeAvailable = WhisperEngine.isNativeAvailable()
                 try {
+                    if (sessionEpoch.get() != enqueueEpoch || clientMessenger == null) {
+                        cancelledBySession = true
+                        android.util.Log.i(TAG, "Aborted queued :voice job (gen=$generation) after unbind/unload")
+                        return@execute
+                    }
                     if (!isFinal && generation < latestFinalGeneration.get()) {
                         return@execute
                     }
@@ -225,23 +249,32 @@ class WhisperWorkerService : Service() {
                         }
                         val memIssue = WhisperEngine.checkMemoryHeadroom(applicationContext, modelFile, requireModelOverhead = true)
                         if (memIssue != null) {
+                            sendWorkerLog('W', "WhisperEngine", "Inference skipped (load headroom): $memIssue")
                             whisperEngine.release()
                             errorMessage = memIssue
                             return@execute
                         }
+                        val loadStartMs = System.currentTimeMillis()
                         if (!whisperEngine.loadModel(modelFile)) {
                             errorMessage = whisperEngine.lastErrorDetail?.let { "Model init failed ($it)" } ?: "Model init failed"
+                            sendWorkerLog('W', "WhisperEngine", "Model load failed during inference: $errorMessage")
                             return@execute
                         }
+                        sendWorkerLog('I', "WhisperEngine", "Loaded ${modelFile.name} in :voice (${System.currentTimeMillis() - loadStartMs}ms)")
                     } else {
                         val memIssue = WhisperEngine.checkMemoryHeadroom(applicationContext, modelFile, requireModelOverhead = false)
                         if (memIssue != null) {
+                            sendWorkerLog('W', "WhisperEngine", "Inference skipped (runtime headroom): $memIssue")
                             whisperEngine.release()
                             errorMessage = memIssue
                             return@execute
                         }
                     }
 
+                    if (sessionEpoch.get() != enqueueEpoch || clientMessenger == null) {
+                        cancelledBySession = true
+                        return@execute
+                    }
                     if (!isFinal && generation < latestFinalGeneration.get()) {
                         return@execute
                     }
@@ -250,6 +283,7 @@ class WhisperWorkerService : Service() {
                     if (samples == null || samples.isEmpty()) {
                         if (isFinal && incomingAudio != null && incomingAudio.sampleCount > 0) {
                             errorMessage = "Audio transfer failed"
+                            sendWorkerLog('W', TAG, "Audio IPC transfer returned null/empty (mode=${incomingAudio.transportMode}, samples=${incomingAudio.sampleCount})")
                         }
                         return@execute
                     }
@@ -276,16 +310,18 @@ class WhisperWorkerService : Service() {
                     errorMessage = "Engine stopped (${t.javaClass.simpleName})"
                 } finally {
                     incomingAudio?.close()
-                    sendTranscribeResult(
-                        requestId = requestId,
-                        generation = generation,
-                        isFinal = isFinal,
-                        rawText = rawText,
-                        elapsedMs = elapsedMs,
-                        rtf = rtf,
-                        errorMessage = errorMessage,
-                        nativeAvailable = nativeAvailable
-                    )
+                    if (!cancelledBySession) {
+                        sendTranscribeResult(
+                            requestId = requestId,
+                            generation = generation,
+                            isFinal = isFinal,
+                            rawText = rawText,
+                            elapsedMs = elapsedMs,
+                            rtf = rtf,
+                            errorMessage = errorMessage,
+                            nativeAvailable = nativeAvailable
+                        )
+                    }
                 }
             }
         } catch (t: Throwable) {
@@ -360,6 +396,21 @@ class WhisperWorkerService : Service() {
             }
             messenger.send(msg)
         } catch (e: RemoteException) {
+            clientMessenger = null
+        }
+    }
+
+    private fun sendWorkerLog(level: Char, tag: String, message: String) {
+        val messenger = clientMessenger ?: return
+        try {
+            val msg = Message.obtain(null, VoiceIpcProtocol.WORKER_EVENT_LOG)
+            msg.data = Bundle().apply {
+                putChar(VoiceIpcProtocol.KEY_LOG_LEVEL, level)
+                putString(VoiceIpcProtocol.KEY_LOG_TAG, tag)
+                putString(VoiceIpcProtocol.KEY_LOG_MESSAGE, message)
+            }
+            messenger.send(msg)
+        } catch (_: RemoteException) {
             clientMessenger = null
         }
     }

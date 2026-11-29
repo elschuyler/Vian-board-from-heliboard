@@ -19,6 +19,7 @@ import android.os.Messenger
 import android.os.Parcel
 import androidx.test.core.app.ApplicationProvider
 import helium314.keyboard.latin.App
+import helium314.keyboard.latin.utils.LogCatcher
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -449,5 +450,182 @@ class WhisperWorkerSplitTest {
         } finally {
             modelFile.delete()
         }
+    }
+
+    @Test
+    fun whisperWorkerClient_bindFlagsOmitBindImportantAndForwardWorkerLogs() {
+        assertEquals(Context.BIND_AUTO_CREATE, WhisperWorkerClient.WORKER_BIND_FLAGS)
+        assertEquals(0, WhisperWorkerClient.WORKER_BIND_FLAGS and Context.BIND_IMPORTANT)
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        LogCatcher.init(context)
+        LogCatcher.setEnabled(true)
+        LogCatcher.clearLogs()
+
+        val client = WhisperWorkerClient(
+            context,
+            object : WhisperWorkerClient.Listener {
+                override fun onPrewarmResult(
+                    requestId: Long, success: Boolean, elapsedMs: Long,
+                    modelName: String?, errorMessage: String?, nativeAvailable: Boolean
+                ) {}
+
+                override fun onTranscribeResult(
+                    requestId: Long, generation: Long, isFinal: Boolean,
+                    rawText: String?, elapsedMs: Long, rtf: Float,
+                    errorMessage: String?, nativeAvailable: Boolean
+                ) {}
+
+                override fun onWorkerDied(reason: String) {}
+            }
+        )
+
+        val handleWorkerMsg = WhisperWorkerClient::class.java.getDeclaredMethod(
+            "handleWorkerMessage",
+            Message::class.java
+        ).apply { isAccessible = true }
+
+        val msg = Message.obtain(null, VoiceIpcProtocol.WORKER_EVENT_LOG).apply {
+            data = Bundle().apply {
+                putChar(VoiceIpcProtocol.KEY_LOG_LEVEL, 'W')
+                putString(VoiceIpcProtocol.KEY_LOG_TAG, "WhisperWorkerService")
+                putString(VoiceIpcProtocol.KEY_LOG_MESSAGE, "Test IPC worker log breadcrumb")
+            }
+        }
+        handleWorkerMsg.invoke(client, msg)
+
+        val logs = LogCatcher.getLogs()
+        assertTrue(
+            logs.any {
+                it.level == 'W' &&
+                    it.tag == "WhisperWorkerService" &&
+                    it.message == "Test IPC worker log breadcrumb"
+            }
+        )
+    }
+
+    @Test
+    fun whisperWorkerService_sessionEpochAbortsQueuedTranscribeAfterUnbindAndUnload() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val service = Robolectric.setupService(WhisperWorkerService::class.java)
+        val executorField = WhisperWorkerService::class.java.getDeclaredField("inferenceExecutor").apply {
+            isAccessible = true
+        }
+        val handleClientMsg = WhisperWorkerService::class.java.getDeclaredMethod(
+            "handleClientMessage",
+            Message::class.java
+        ).apply { isAccessible = true }
+
+        val modelFile = File(context.cacheDir, "test_worker_epoch.bin")
+        RandomAccessFile(modelFile, "rw").use { it.setLength(2L * 1024L * 1024L) }
+
+        val receivedResults = AtomicInteger(0)
+        val replyHandler = Handler(Looper.getMainLooper()) { msg ->
+            if (msg.what == VoiceIpcProtocol.WORKER_EVENT_TRANSCRIBE_RESULT) {
+                receivedResults.incrementAndGet()
+            }
+            true
+        }
+        val replyMessenger = Messenger(replyHandler)
+
+        try {
+            handleClientMsg.invoke(
+                service,
+                Message.obtain(null, VoiceIpcProtocol.WORKER_CMD_REGISTER).apply { replyTo = replyMessenger }
+            )
+
+            val executor = executorField.get(service) as ExecutorService
+            val blockerLatch = CountDownLatch(1)
+            val enteredLatch = CountDownLatch(1)
+            executor.execute {
+                enteredLatch.countDown()
+                blockerLatch.await(3, TimeUnit.SECONDS)
+            }
+            assertTrue(enteredLatch.await(3, TimeUnit.SECONDS))
+
+            val payload = AudioIpcTransport.createOutgoing(FloatArray(8_000) { 0.1f })
+            val transcribeMsg = Message.obtain(null, VoiceIpcProtocol.WORKER_CMD_TRANSCRIBE).apply {
+                data = Bundle().apply {
+                    putLong(VoiceIpcProtocol.KEY_REQUEST_ID, 42L)
+                    putLong(VoiceIpcProtocol.KEY_GENERATION, 1L)
+                    putBoolean(VoiceIpcProtocol.KEY_IS_FINAL, true)
+                    putString(VoiceIpcProtocol.KEY_MODEL_PATH, modelFile.absolutePath)
+                    putInt(VoiceIpcProtocol.KEY_NUM_THREADS, 2)
+                    putBoolean(VoiceIpcProtocol.KEY_USE_BEAM_SEARCH, false)
+                    putBoolean(VoiceIpcProtocol.KEY_SUPPRESS_ANNOTATIONS, true)
+                    payload.writeToBundle(this)
+                }
+            }
+            handleClientMsg.invoke(service, transcribeMsg)
+            payload.close()
+
+            // Unbind before queued job executes -> job must abort cleanly without fake error event
+            service.onUnbind(null)
+
+            blockerLatch.countDown()
+            val drainedLatch = CountDownLatch(1)
+            executor.execute { drainedLatch.countDown() }
+            assertTrue(drainedLatch.await(3, TimeUnit.SECONDS))
+            ShadowLooper.runUiThreadTasks()
+            assertEquals(0, receivedResults.get())
+
+            // Re-register and repeat with WORKER_CMD_UNLOAD
+            handleClientMsg.invoke(
+                service,
+                Message.obtain(null, VoiceIpcProtocol.WORKER_CMD_REGISTER).apply { replyTo = replyMessenger }
+            )
+            val blockerLatch2 = CountDownLatch(1)
+            val enteredLatch2 = CountDownLatch(1)
+            executor.execute {
+                enteredLatch2.countDown()
+                blockerLatch2.await(3, TimeUnit.SECONDS)
+            }
+            assertTrue(enteredLatch2.await(3, TimeUnit.SECONDS))
+
+            val payload2 = AudioIpcTransport.createOutgoing(FloatArray(8_000) { 0.2f })
+            val transcribeMsg2 = Message.obtain(null, VoiceIpcProtocol.WORKER_CMD_TRANSCRIBE).apply {
+                data = Bundle().apply {
+                    putLong(VoiceIpcProtocol.KEY_REQUEST_ID, 43L)
+                    putLong(VoiceIpcProtocol.KEY_GENERATION, 2L)
+                    putBoolean(VoiceIpcProtocol.KEY_IS_FINAL, true)
+                    putString(VoiceIpcProtocol.KEY_MODEL_PATH, modelFile.absolutePath)
+                    payload2.writeToBundle(this)
+                }
+            }
+            handleClientMsg.invoke(service, transcribeMsg2)
+            payload2.close()
+            handleClientMsg.invoke(service, Message.obtain(null, VoiceIpcProtocol.WORKER_CMD_UNLOAD))
+
+            blockerLatch2.countDown()
+            val drainedLatch2 = CountDownLatch(1)
+            executor.execute { drainedLatch2.countDown() }
+            assertTrue(drainedLatch2.await(3, TimeUnit.SECONDS))
+            ShadowLooper.runUiThreadTasks()
+            assertEquals(0, receivedResults.get())
+        } finally {
+            modelFile.delete()
+        }
+    }
+
+    @Test
+    fun voiceInputService_pauseRecordingWithoutTriggerFinalInferenceReleasesAudioBuffer() {
+        val service = Robolectric.setupService(VoiceInputService::class.java)
+        val stateField = VoiceInputService::class.java.getDeclaredField("currentState").apply { isAccessible = true }
+        val bufferField = VoiceInputService::class.java.getDeclaredField("audioBuffer").apply { isAccessible = true }
+        val countField = VoiceInputService::class.java.getDeclaredField("audioSampleCount").apply { isAccessible = true }
+        val pauseMethod = VoiceInputService::class.java.getDeclaredMethod(
+            "pauseRecording",
+            Boolean::class.javaPrimitiveType
+        ).apply { isAccessible = true }
+
+        bufferField.set(service, FloatArray(16_000))
+        countField.setInt(service, 4_000)
+        stateField.set(service, VoiceIpcProtocol.ServiceState.RECORDING)
+
+        pauseMethod.invoke(service, false)
+
+        assertEquals(VoiceIpcProtocol.ServiceState.PAUSED, stateField.get(service))
+        assertNull(bufferField.get(service))
+        assertEquals(0, countField.getInt(service))
     }
 }

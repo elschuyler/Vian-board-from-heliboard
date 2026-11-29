@@ -366,8 +366,12 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
     }
 
     public void closeVoiceInput() {
+        closeVoiceInput("unspecified");
+    }
+
+    public void closeVoiceInput(@NonNull final String reason) {
         if (mVoiceInputView != null) {
-            mVoiceInputView.stopVoiceInput();
+            mVoiceInputView.stopVoiceInput(reason);
             mVoiceInputView.setVisibility(View.GONE);
         }
         if (mVoicePreviewStrip != null) {
@@ -448,7 +452,7 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
         }
         if (mVoiceInputView != null && (mVoiceInputView.getVisibility() == View.VISIBLE || mVoiceInputView.isVoiceActive())) {
             mVoiceInputView.setVisibility(View.GONE);
-            mVoiceInputView.stopVoiceInput();
+            mVoiceInputView.stopVoiceInput("switch_to_main");
         }
         if (mSecurityVaultExplorerView != null && mSecurityVaultExplorerView.getVisibility() == View.VISIBLE) {
             mSecurityVaultExplorerView.setVisibility(View.GONE);
@@ -517,7 +521,7 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
             mPatternUnlockView = null;
         }
         if (activeModalView != mVoiceInputView && mVoiceInputView != null) {
-            mVoiceInputView.stopVoiceInput();
+            mVoiceInputView.stopVoiceInput("lite_mode_single_modal");
             mVoiceInputView.setVisibility(View.GONE);
             detachOptionalModal(mVoiceInputView);
             mVoiceInputView = null;
@@ -572,7 +576,7 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
         }
         if (mVoiceInputView != null && (mVoiceInputView.getVisibility() == View.VISIBLE || mVoiceInputView.isVoiceActive())) {
             mVoiceInputView.setVisibility(View.GONE);
-            mVoiceInputView.stopVoiceInput();
+            mVoiceInputView.stopVoiceInput("switch_to_emoji");
         }
         if (mEmojiPalettesView == null) {
             mEmojiPalettesView = inflateOptionalModal(R.layout.emoji_palettes_view);
@@ -631,7 +635,7 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
         }
         if (mVoiceInputView != null && (mVoiceInputView.getVisibility() == View.VISIBLE || mVoiceInputView.isVoiceActive())) {
             mVoiceInputView.setVisibility(View.GONE);
-            mVoiceInputView.stopVoiceInput();
+            mVoiceInputView.stopVoiceInput("switch_to_clipboard");
         }
         enforceLiteModeSingleModal(mClipboardHistoryView);
         syncImeSecureFlag();
@@ -667,7 +671,7 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
         }
         if (mVoiceInputView != null && (mVoiceInputView.getVisibility() == View.VISIBLE || mVoiceInputView.isVoiceActive())) {
             mVoiceInputView.setVisibility(View.GONE);
-            mVoiceInputView.stopVoiceInput();
+            mVoiceInputView.stopVoiceInput("switch_to_prompt");
         }
         if (mClipboardHistoryView != null) {
             mClipboardHistoryView.startPromptHistory(
@@ -713,7 +717,7 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
         }
         if (mVoiceInputView != null && (mVoiceInputView.getVisibility() == View.VISIBLE || mVoiceInputView.isVoiceActive())) {
             mVoiceInputView.setVisibility(View.GONE);
-            mVoiceInputView.stopVoiceInput();
+            mVoiceInputView.stopVoiceInput("switch_to_shortcuts");
         }
         if (mDesktopShortcutsStripScrollView != null) {
             mDesktopShortcutsStripScrollView.post(() -> mDesktopShortcutsStripScrollView.fullScroll(HorizontalScrollView.FOCUS_RIGHT));
@@ -989,7 +993,7 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
         }
         if (mVoiceInputView != null && (mVoiceInputView.getVisibility() == View.VISIBLE || mVoiceInputView.isVoiceActive())) {
             mVoiceInputView.setVisibility(View.GONE);
-            mVoiceInputView.stopVoiceInput();
+            mVoiceInputView.stopVoiceInput("switch_to_pattern");
         }
         if (mPatternUnlockView == null) return;
         mPatternUnlockView.startPatternUnlock(
@@ -1055,7 +1059,7 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
         }
         if (mVoiceInputView != null && (mVoiceInputView.getVisibility() == View.VISIBLE || mVoiceInputView.isVoiceActive())) {
             mVoiceInputView.setVisibility(View.GONE);
-            mVoiceInputView.stopVoiceInput();
+            mVoiceInputView.stopVoiceInput("switch_to_vault");
         }
         if (mChosenEntryView != null && mChosenEntryView.getVisibility() == View.VISIBLE) {
             mChosenEntryView.setVisibility(View.GONE);
@@ -1111,7 +1115,7 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
         }
         if (mVoiceInputView != null && (mVoiceInputView.getVisibility() == View.VISIBLE || mVoiceInputView.isVoiceActive())) {
             mVoiceInputView.setVisibility(View.GONE);
-            mVoiceInputView.stopVoiceInput();
+            mVoiceInputView.stopVoiceInput("switch_to_chosen_entry");
         }
         if (mSecurityVaultExplorerView != null && mSecurityVaultExplorerView.getVisibility() == View.VISIBLE) {
             mSecurityVaultExplorerView.setVisibility(View.GONE);
@@ -1251,7 +1255,7 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
         Log.w(TAG, "onToggleKeyboard() : Current = " + currentState + " : Toggle = " + toggleState);
         if (currentState == toggleState) {
             if (currentState == KeyboardSwitchState.VOICE) {
-                closeVoiceInput();
+                closeVoiceInput("toggle_off");
             } else {
                 setAlphabetKeyboard(ShiftMode.UNSHIFT);
             }
@@ -1436,7 +1440,7 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
         loadKeyboard(mLatinIME.getCurrentInputEditorInfo(), Settings.getValues(),
                 mLatinIME.getCurrentAutoCapsState(), mLatinIME.getCurrentRecapitalizeState(), null);
         if (isOwnDialogInput) {
-            closeVoiceInput();
+            closeVoiceInput("reload_own_dialog");
             return;
         }
         if (wasEmoji) {
@@ -1722,7 +1726,7 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
             mChosenEntryView = null;
         }
         if (mVoiceInputView != null) {
-            mVoiceInputView.stopVoiceInput();
+            mVoiceInputView.stopVoiceInput("deallocate_memory");
             mVoiceInputView.setVisibility(View.GONE);
             detachOptionalModal(mVoiceInputView);
             mVoiceInputView = null;
@@ -1757,7 +1761,7 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
             if (mVoiceInputView.getVisibility() == View.VISIBLE) {
                 mVoiceInputView.pauseVoiceInput();
             } else {
-                mVoiceInputView.stopVoiceInput();
+                mVoiceInputView.stopVoiceInput("trim_memory_hidden");
                 detachOptionalModal(mVoiceInputView);
                 mVoiceInputView = null;
             }

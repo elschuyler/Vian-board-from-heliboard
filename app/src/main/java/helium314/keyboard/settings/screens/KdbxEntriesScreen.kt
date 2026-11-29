@@ -8,6 +8,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -46,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,7 +59,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -93,6 +98,8 @@ fun KdbxEntriesScreen(
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val dao = remember { SecurityVaultDao.getInstance(context) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
@@ -114,6 +121,10 @@ fun KdbxEntriesScreen(
 
     val isSelectionMode = selectedEntryUuids.isNotEmpty() || selectedGroupUuids.isNotEmpty()
     val totalSelectedCount = selectedEntryUuids.size + selectedGroupUuids.size
+    var lastSelectedCount by remember { mutableIntStateOf(0) }
+    if (totalSelectedCount > 0) {
+        lastSelectedCount = totalSelectedCount
+    }
 
     fun reloadData() {
         groups = dao.getAllGroups()
@@ -272,144 +283,90 @@ fun KdbxEntriesScreen(
         }
     }
 
+    val renameTarget = if (selectedGroupUuids.size == 1 && selectedEntryUuids.isEmpty()) {
+        groupMap[selectedGroupUuids.first()]
+    } else null
+
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top + WindowInsetsSides.Bottom),
         topBar = {
-            if (isSelectionMode) {
-                Surface(color = MaterialTheme.colorScheme.primaryContainer) {
-                    TopAppBar(
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            navigationIconContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            actionIconContentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                        ),
-                        windowInsets = WindowInsets(0),
-                        navigationIcon = {
-                            IconButton(
-                                onClick = { clearSelection() },
-                                modifier = Modifier.testTag("vault_cab_close")
-                            ) {
-                                CloseIcon(R.string.vault_cab_clear_selection)
-                            }
-                        },
-                        title = {
-                            Text(
-                                text = stringResource(R.string.vault_cab_selected_count, totalSelectedCount),
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.testTag("vault_cab_count")
-                            )
-                        },
-                        actions = {
-                            IconButton(
-                                onClick = { toggleSelectAllVisible() },
-                                modifier = Modifier.testTag("vault_cab_select_all")
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_select_all_rounded),
-                                    contentDescription = stringResource(R.string.vault_cab_select_all),
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                            if (selectedGroupUuids.size == 1 && selectedEntryUuids.isEmpty()) {
-                                val targetFolder = groupMap[selectedGroupUuids.first()]
-                                if (targetFolder != null) {
-                                    IconButton(
-                                        onClick = { renamingGroup = targetFolder },
-                                        modifier = Modifier.testTag("vault_cab_rename")
-                                    ) {
-                                        Icon(
-                                            painter = painterResource(R.drawable.ic_edit),
-                                            contentDescription = stringResource(R.string.vault_cab_rename),
-                                            modifier = Modifier.size(22.dp)
-                                        )
-                                    }
-                                }
-                            }
-                            IconButton(
-                                onClick = { showMoveDialog = true },
-                                modifier = Modifier.testTag("vault_cab_move")
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_drive_file_move),
-                                    contentDescription = stringResource(R.string.vault_cab_move),
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                            IconButton(
-                                onClick = { showDeleteDialog = true },
-                                modifier = Modifier.testTag("vault_cab_delete")
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_bin_rounded),
-                                    contentDescription = stringResource(R.string.vault_cab_delete),
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                        }
-                    )
-                }
-            } else {
-                Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
-                    TopAppBar(
-                        windowInsets = WindowInsets(0),
-                        navigationIcon = {
-                            BackButton { handleBackAction() }
-                        },
-                        title = {
-                            if (isSearchActive) {
-                                OutlinedTextField(
-                                    value = searchQuery,
-                                    onValueChange = { searchQuery = it },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 4.dp)
-                                        .testTag("vault_search_input"),
-                                    placeholder = {
-                                        Text(
-                                            text = stringResource(R.string.vault_entries_search_hint),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    },
-                                    singleLine = true,
-                                    shape = RoundedCornerShape(12.dp)
-                                )
-                            } else {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainer
+                ),
+                windowInsets = WindowInsets.safeDrawing.only(
+                    WindowInsetsSides.Horizontal + WindowInsetsSides.Top
+                ),
+                navigationIcon = {
+                    BackButton { handleBackAction() }
+                },
+                title = {
+                    if (isSearchActive) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .testTag("vault_search_input"),
+                            placeholder = {
                                 Text(
-                                    text = currentGroup?.name ?: stringResource(R.string.vault_entries_title),
+                                    text = stringResource(R.string.vault_entries_search_hint),
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.testTag("vault_toolbar_title")
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                    } else {
+                        Text(
+                            text = currentGroup?.name ?: stringResource(R.string.vault_entries_title),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("vault_toolbar_title")
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = {
+                            isFabExpanded = false
+                            if (isSearchActive) {
+                                isSearchActive = false
+                                searchQuery = ""
+                                clearSelection()
+                            } else {
+                                clearSelection()
+                                isSearchActive = true
                             }
                         },
-                        actions = {
-                            IconButton(
-                                onClick = {
-                                    isFabExpanded = false
-                                    if (isSearchActive) {
-                                        isSearchActive = false
-                                        searchQuery = ""
-                                        clearSelection()
-                                    } else {
-                                        clearSelection()
-                                        isSearchActive = true
-                                    }
-                                },
-                                modifier = Modifier.testTag("vault_search_toggle")
-                            ) {
-                                if (isSearchActive) {
-                                    CloseIcon(R.string.dialog_close)
-                                } else {
-                                    SearchIcon()
-                                }
-                            }
+                        modifier = Modifier.testTag("vault_search_toggle")
+                    ) {
+                        if (isSearchActive) {
+                            CloseIcon(R.string.dialog_close)
+                        } else {
+                            SearchIcon()
                         }
-                    )
+                    }
                 }
+            )
+        },
+        bottomBar = {
+            AnimatedVisibility(
+                visible = isSelectionMode,
+                enter = fadeIn() + slideInVertically { it },
+                exit = fadeOut() + slideOutVertically { it }
+            ) {
+                VaultSelectionBottomBar(
+                    selectedCount = lastSelectedCount.coerceAtLeast(1),
+                    canRename = renameTarget != null,
+                    onClearSelection = { clearSelection() },
+                    onSelectAll = { toggleSelectAllVisible() },
+                    onRename = { renameTarget?.let { renamingGroup = it } },
+                    onMove = { showMoveDialog = true },
+                    onDelete = { showDeleteDialog = true }
+                )
             }
         },
         floatingActionButton = {
@@ -492,7 +449,7 @@ fun KdbxEntriesScreen(
                 } else {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(top = 8.dp, bottom = 96.dp),
+                        contentPadding = PaddingValues(top = 8.dp, bottom = if (isSelectionMode) 16.dp else 96.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         if (visibleFolders.isNotEmpty()) {
@@ -513,6 +470,8 @@ fun KdbxEntriesScreen(
                                     },
                                     onLongClick = {
                                         isFabExpanded = false
+                                        focusManager.clearFocus()
+                                        keyboardController?.hide()
                                         if (!isSelectionMode) {
                                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         }
@@ -549,6 +508,8 @@ fun KdbxEntriesScreen(
                                 },
                                 onLongClick = {
                                     isFabExpanded = false
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
                                     if (!isSelectionMode) {
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     }

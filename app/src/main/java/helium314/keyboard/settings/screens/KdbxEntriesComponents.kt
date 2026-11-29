@@ -18,11 +18,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -33,6 +39,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
@@ -57,6 +64,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import helium314.keyboard.latin.R
+import helium314.keyboard.latin.utils.CloseIcon
 import helium314.keyboard.security.vault.crypto.VaultCryptoManager
 import helium314.keyboard.security.vault.data.VaultEntryEntity
 import helium314.keyboard.security.vault.data.VaultGroupEntity
@@ -535,3 +543,98 @@ private fun SpeedDialOptionRow(
         }
     }
 }
+
+@Composable
+internal fun VaultSelectionBottomBar(
+    selectedCount: Int,
+    canRename: Boolean,
+    onClearSelection: () -> Unit,
+    onSelectAll: () -> Unit,
+    onRename: () -> Unit,
+    onMove: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("vault_cab_bottom_bar"),
+        color = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        tonalElevation = 6.dp,
+        shadowElevation = 8.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(
+                        WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom
+                    )
+                )
+                .heightIn(min = 64.dp)
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = onClearSelection,
+                modifier = Modifier.testTag("vault_cab_close")
+            ) {
+                CloseIcon(R.string.vault_cab_clear_selection)
+            }
+            Text(
+                text = stringResource(R.string.vault_cab_selected_count, selectedCount),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 4.dp)
+                    .testTag("vault_cab_count")
+            )
+            IconButton(
+                onClick = onSelectAll,
+                modifier = Modifier.testTag("vault_cab_select_all")
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_select_all_rounded),
+                    contentDescription = stringResource(R.string.vault_cab_select_all),
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            if (canRename) {
+                IconButton(
+                    onClick = onRename,
+                    modifier = Modifier.testTag("vault_cab_rename")
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_edit),
+                        contentDescription = stringResource(R.string.vault_cab_rename),
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+            IconButton(
+                onClick = onMove,
+                modifier = Modifier.testTag("vault_cab_move")
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_drive_file_move),
+                    contentDescription = stringResource(R.string.vault_cab_move),
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.testTag("vault_cab_delete")
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_bin_rounded),
+                    contentDescription = stringResource(R.string.vault_cab_delete),
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+    }
+}
+

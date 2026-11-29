@@ -308,3 +308,27 @@
   - **Not tested locally**: Live Compose UI rendering of `KdbxEntriesScreen` / `KdbxEntryEditorScreen` on hardware or emulator (not executed locally; awaits GitHub Actions CI APK build & on-device install).
 - **Deviation from requested**: None.
 - **Known issue or follow-up needed**: Pre-existing `debug.keystore.base64`, `.build-outputs/app-debug.apk`, and fallback `"android"`/`"androiddebugkey"` strings in `app/build.gradle.kts` remain in the workspace outside scope (tracked in Security Findings). Verify Security Vault entries screen, subfolder breadcrumbs, and entry editor folder selector on physical device after GitHub Actions CI build.
+
+### Receipt 008-10
+- **Timestamp**: 2026-11-28T14:33:00-08:00
+- **Requested**:
+  - Fix KDBX Entries multi-select context bar colliding with the Android status bar by moving it to the bottom above the Android bottom navigation bar (**Option 2**), restore status-bar top insets, and complete Phase 122 verification (`testDebugUnitTest`, `:app:assembleMinifiedDebug`, `:app:lintVitalMinifiedDebug`, `BLUEPRINT.md`, `RECEIPTS_008.md`, and `debug.keystore` cleanup).
+- **Exact files touched**:
+  - `app/src/main/java/helium314/keyboard/settings/screens/KdbxEntriesScreen.kt`
+  - `app/src/main/java/helium314/keyboard/settings/screens/KdbxEntriesComponents.kt`
+  - `BLUEPRINT.md`
+  - `receipts/RECEIPTS_008.md`
+  - Deleted auto-generated `debug.keystore` after final Gradle/compile runs
+- **What was actually done**:
+  1. Replaced `TopAppBar(..., windowInsets = WindowInsets(0))` in `KdbxEntriesScreen.kt` with `WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)` and removed the top multi-select CAB mode so the toolbar/search bar clears the Android status bar.
+  2. Added `VaultSelectionBottomBar` in `KdbxEntriesComponents.kt` (`vault_cab_bottom_bar`) with `WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)` padding, `[X]` clear (`vault_cab_close`), `"N selected"` (`vault_cab_count`), `[Select All]` (`vault_cab_select_all`), conditional single-folder `[Rename]` (`vault_cab_rename`), `[Move]` (`vault_cab_move`), and `[Delete]` (`vault_cab_delete`).
+  3. Wired `VaultSelectionBottomBar` into `Scaffold(bottomBar = ...)` with `AnimatedVisibility` + `lastSelectedCount` exit-animation guard, cleared search IME focus (`focusManager.clearFocus()` / `keyboardController?.hide()`) on item/folder `onLongClick`, and adjusted `LazyColumn` bottom `contentPadding` (`16.dp` in selection mode vs `96.dp` with Speed-Dial FAB).
+  4. Verified all builds/tests and deleted auto-generated `debug.keystore`.
+- **How it was verified**:
+  - Local Gradle/Robolectric/JVM/R8/lintVital/applet verification only:
+    - **100/100 tests PASSED** (`0` failures, `0` errors, `0` skipped) across **19 suites** (`BackupCryptoTest` [7], `ChevronIncognitoToggleTest` [5], `DesktopShortcutsTest` [6], `InputTest` [6], `KdbxAttachmentTest` [1], `KeySpecParserTest` [2], `KeyboardHintsAndNumberRowTest` [4], `LayoutTest` [1], `LiteDictionaryDropTest` [1], `PrivacyVaultPillTest` [6], `SaveGestureDataTest` [3], `SecurityVaultManagementTest` [6], `SpellCheckerTest` [2], `StabilizationHardeningTest` [9], `StabilizationRegressionTest` [11], `SubtypeTest` [2], `VaultLockoutTest` [7], `VoiceActionsTest` [11], `WhisperWorkerSplitTest` [10]).
+    - `gradle :app:assembleMinifiedDebug :app:lintVitalMinifiedDebug --no-daemon --console=plain` built `app-minifiedDebug.apk` (6.5 MB) and completed `lintVitalMinifiedDebug` (`BUILD SUCCESSFUL`).
+    - `compile_applet` passed (`Build succeeded - the applet is compiled`), and Compose drawable audit confirmed `0` non-vector XML `painterResource` calls.
+  - **Not tested locally**: Live edge-to-edge UI layout of `TopAppBar` below Android status bar and `VaultSelectionBottomBar` above 3-button / gesture bottom navigation bar on hardware or emulator (not executed locally; awaits GitHub Actions CI APK build & on-device install).
+- **Deviation from requested**: None.
+- **Known issue or follow-up needed**: Pre-existing `debug.keystore.base64` and fallback `"android"`/`"androiddebugkey"` strings in `app/build.gradle.kts` (`lines 34-36`) remain in the workspace outside scope (tracked in Security Findings). Verify status-bar clearance, bottom-bar inset clearance above system navigation, long-press selection actions, and search-to-long-press IME dismissal on physical device after GitHub Actions CI build.

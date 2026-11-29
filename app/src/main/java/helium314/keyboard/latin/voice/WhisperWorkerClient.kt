@@ -30,6 +30,7 @@ open class WhisperWorkerClient(
         private const val TAG = "WhisperWorkerClient"
         private const val COMPONENT_NAME = "WhisperWorkerClient"
         private const val CONNECT_TIMEOUT_MS = 5_000L
+        internal const val WORKER_BIND_FLAGS = Context.BIND_AUTO_CREATE
     }
 
     interface Listener {
@@ -172,7 +173,7 @@ open class WhisperWorkerClient(
             val bound = context.bindService(
                 intent,
                 serviceConnection,
-                Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT
+                WORKER_BIND_FLAGS
             )
             if (!bound) {
                 synchronized(lock) {
@@ -301,7 +302,9 @@ open class WhisperWorkerClient(
     private fun handleWorkerMessage(msg: Message): Boolean {
         val data = msg.data ?: return true
         val requestId = data.getLong(VoiceIpcProtocol.KEY_REQUEST_ID, 0L)
-        activePayloads.remove(requestId)?.close()
+        if (requestId > 0L) {
+            activePayloads.remove(requestId)?.close()
+        }
 
         when (msg.what) {
             VoiceIpcProtocol.WORKER_EVENT_PREWARM_RESULT -> {
@@ -325,6 +328,14 @@ open class WhisperWorkerClient(
                     errorMessage = data.getString(VoiceIpcProtocol.KEY_ERROR_MESSAGE),
                     nativeAvailable = data.getBoolean(VoiceIpcProtocol.KEY_NATIVE_AVAILABLE, false)
                 )
+            }
+            VoiceIpcProtocol.WORKER_EVENT_LOG -> {
+                val level = data.getChar(VoiceIpcProtocol.KEY_LOG_LEVEL, 'I')
+                val tag = data.getString(VoiceIpcProtocol.KEY_LOG_TAG) ?: "WhisperWorkerService"
+                val message = data.getString(VoiceIpcProtocol.KEY_LOG_MESSAGE)
+                if (!message.isNullOrBlank()) {
+                    LogCatcher.log(level, tag, message)
+                }
             }
         }
         return true

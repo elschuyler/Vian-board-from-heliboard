@@ -48,6 +48,7 @@ object VoiceIpcProtocol {
     // :voice Worker Service -> Main Events
     const val WORKER_EVENT_PREWARM_RESULT = 301
     const val WORKER_EVENT_TRANSCRIBE_RESULT = 302
+    const val WORKER_EVENT_LOG = 303
 
     // Worker Bundle Data Keys
     const val KEY_REQUEST_ID = "key_request_id"
@@ -68,4 +69,7 @@ object VoiceIpcProtocol {
     const val KEY_SUCCESS = "key_success"
     const val KEY_NATIVE_AVAILABLE = "key_native_available"
     const val KEY_MODEL_NAME = "key_model_name"
+    const val KEY_LOG_LEVEL = "key_log_level"
+    const val KEY_LOG_TAG = "key_log_tag"
+    const val KEY_LOG_MESSAGE = "key_log_message"
 }

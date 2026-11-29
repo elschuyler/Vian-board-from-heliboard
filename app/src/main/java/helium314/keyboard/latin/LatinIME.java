@@ -737,6 +737,9 @@ public class LatinIME extends InputMethodService implements
         mStatsUtilsManager.onDestroy(this /* context */);
         super.onDestroy();
         mHandler.removeCallbacksAndMessages(null);
+        LogCatcher.INSTANCE.i("LatinIME_Lifecycle",
+                "LatinIME onDestroy (voiceShowing=" + mKeyboardSwitcher.isShowingVoiceInput()
+                        + ", liteMode=" + mSettings.getCurrent().mLiteMode + ")");
         deallocateMemory();
         helium314.keyboard.latin.utils.LogCatcher.INSTANCE.markComponentInactive("LatinIME", "Destroyed");
     }
@@ -826,7 +829,7 @@ public class LatinIME extends InputMethodService implements
     @Override
     public void onFinishInputView(final boolean finishingInput) {
         if (!mKeyboardSwitcher.isPendingVoiceLaunch() && mKeyboardSwitcher.isShowingVoiceInput()) {
-            mKeyboardSwitcher.closeVoiceInput();
+            mKeyboardSwitcher.closeVoiceInput("finish_input_view");
         }
         if (mKeyboardSwitcher.isShowingSecurityVaultExplorer()) {
             mKeyboardSwitcher.closeSecurityVaultExplorer(false);
@@ -844,7 +847,7 @@ public class LatinIME extends InputMethodService implements
     @Override
     public void onFinishInput() {
         if (!mKeyboardSwitcher.isPendingVoiceLaunch() && mKeyboardSwitcher.isShowingVoiceInput()) {
-            mKeyboardSwitcher.closeVoiceInput();
+            mKeyboardSwitcher.closeVoiceInput("finish_input");
         }
         if (mKeyboardSwitcher.isShowingSecurityVaultExplorer()) {
             mKeyboardSwitcher.closeSecurityVaultExplorer(false);
@@ -1103,14 +1106,14 @@ public class LatinIME extends InputMethodService implements
     public void onWindowHidden() {
         super.onWindowHidden();
         Log.i(TAG, "onWindowHidden");
-        LogCatcher.INSTANCE.i(TAG, "IME window hidden (showing=" + isInputViewShown() + ")");
+        LogCatcher.INSTANCE.i("LatinIME_Lifecycle", "IME window hidden (showing=" + isInputViewShown() + ")");
         if (mKeyboardSwitcher != null && mKeyboardSwitcher.isFloatingModalActive()) {
             mKeyboardSwitcher.closeFloatingModal();
         }
         TempIncognitoManager.onKeyboardClosed();
         VaultSessionManager.INSTANCE.lockVaults();
         if (!mKeyboardSwitcher.isPendingVoiceLaunch() && mKeyboardSwitcher.isShowingVoiceInput()) {
-            mKeyboardSwitcher.closeVoiceInput();
+            mKeyboardSwitcher.closeVoiceInput("window_hidden");
         }
         if (mKeyboardSwitcher.isShowingPatternUnlock()) {
             mKeyboardSwitcher.closeSecondaryKeyboard();
@@ -1136,6 +1139,7 @@ public class LatinIME extends InputMethodService implements
     void onFinishInputInternal() {
         super.onFinishInput();
         Log.i(TAG, "onFinishInput");
+        LogCatcher.INSTANCE.i("LatinIME_Lifecycle", "onFinishInput");
         mSuppressedVaultPhrase = null;
 
         mDictionaryFacilitator.onFinishInput();
@@ -1148,7 +1152,7 @@ public class LatinIME extends InputMethodService implements
     void onFinishInputViewInternal(final boolean finishingInput) {
         super.onFinishInputView(finishingInput);
         Log.i(TAG, "onFinishInputView");
-        LogCatcher.INSTANCE.i(TAG, "onFinishInputViewInternal finishingInput=" + finishingInput);
+        LogCatcher.INSTANCE.i("LatinIME_Lifecycle", "onFinishInputViewInternal finishingInput=" + finishingInput);
         cleanupInternalStateForFinishInput();
     }
 
@@ -1240,7 +1244,7 @@ public class LatinIME extends InputMethodService implements
     @Override
     public void hideWindow() {
         Log.i(TAG, "hideWindow");
-        LogCatcher.INSTANCE.i(TAG, "hideWindow invoked (liteMode=" + mSettings.getCurrent().mLiteMode + ")");
+        LogCatcher.INSTANCE.i("LatinIME_Lifecycle", "hideWindow invoked (liteMode=" + mSettings.getCurrent().mLiteMode + ")");
         if (hasSuggestionStripView() && mSettings.getCurrent().mToolbarMode == ToolbarMode.EXPANDABLE)
             mSuggestionStripView.setToolbarVisibility(false);
         mKeyboardSwitcher.onHideWindow();
@@ -1262,7 +1266,7 @@ public class LatinIME extends InputMethodService implements
     public void requestHideSelf(int flags) {
         super.requestHideSelf(flags);
         Log.i(TAG, "requestHideSelf: " + flags);
-        LogCatcher.INSTANCE.i(TAG, "requestHideSelf flags=" + flags);
+        LogCatcher.INSTANCE.i("LatinIME_Lifecycle", "requestHideSelf flags=" + flags);
     }
 
     @Override
@@ -1604,9 +1608,9 @@ public class LatinIME extends InputMethodService implements
 
 
     public void onVoiceInputTriggered() {
-        LogCatcher.INSTANCE.i("LatinIME", "Voice input triggered (showingVoiceInput=" + mKeyboardSwitcher.isShowingVoiceInput() + ")");
+        LogCatcher.INSTANCE.i("LatinIME_Lifecycle", "Voice input triggered (showingVoiceInput=" + mKeyboardSwitcher.isShowingVoiceInput() + ")");
         if (mKeyboardSwitcher.isShowingVoiceInput()) {
-            mKeyboardSwitcher.closeVoiceInput();
+            mKeyboardSwitcher.closeVoiceInput("voice_key_toggle");
             return;
         }
         if (!VoicePermissionBridge.INSTANCE.hasRecordAudioPermission(this)) {
@@ -2234,8 +2238,8 @@ public class LatinIME extends InputMethodService implements
     public boolean onKeyDown(final int keyCode, final KeyEvent keyEvent) {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             if (mKeyboardSwitcher.isShowingVoiceInput()) {
-                LogCatcher.INSTANCE.i("LatinIME", "Voice modal dismissed via Back key");
-                mKeyboardSwitcher.closeVoiceInput();
+                LogCatcher.INSTANCE.i("LatinIME_Lifecycle", "Voice modal dismissed via Back key");
+                mKeyboardSwitcher.closeVoiceInput("back_key");
                 return true;
             }
             if (mKeyboardSwitcher.isShowingSecurityVaultExplorer()) {
@@ -2465,17 +2469,31 @@ public class LatinIME extends InputMethodService implements
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
         LogCatcher.flushPendingLogs();
-        if (mSettings.getCurrent().mLiteMode) {
-            mKeyboardSwitcher.trimMemory();
+        final boolean voiceShowing = mKeyboardSwitcher != null && mKeyboardSwitcher.isShowingVoiceInput();
+        final boolean liteMode = mSettings.getCurrent().mLiteMode;
+        if (voiceShowing || level >= TRIM_MEMORY_RUNNING_LOW) {
+            LogCatcher.INSTANCE.w("LatinIME_Lifecycle",
+                    "onTrimMemory level=" + level + " (voiceShowing=" + voiceShowing + ", liteMode=" + liteMode + ")",
+                    null);
+        }
+        final boolean skipVoiceUiHiddenTrim = level == TRIM_MEMORY_UI_HIDDEN && voiceShowing;
+        if (liteMode) {
+            if (!skipVoiceUiHiddenTrim && mKeyboardSwitcher != null) {
+                mKeyboardSwitcher.trimMemory();
+            }
             mDictionaryFacilitator.dropSecondaryDictionaries();
         }
         switch (level) {
             case TRIM_MEMORY_UI_HIDDEN -> {
-                mKeyboardSwitcher.trimMemory();
+                if (!skipVoiceUiHiddenTrim && mKeyboardSwitcher != null) {
+                    mKeyboardSwitcher.trimMemory();
+                }
             }
             case TRIM_MEMORY_RUNNING_LOW, TRIM_MEMORY_RUNNING_CRITICAL, TRIM_MEMORY_COMPLETE -> {
                 KeyboardLayoutSet.Companion.trimMemory(true);
-                mKeyboardSwitcher.trimMemory();
+                if (mKeyboardSwitcher != null) {
+                    mKeyboardSwitcher.trimMemory();
+                }
                 mDictionaryFacilitator.dropSecondaryDictionaries();
             }
             // deallocateMemory always called on hiding, and should not be called when showing

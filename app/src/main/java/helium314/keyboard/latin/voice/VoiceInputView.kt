@@ -391,7 +391,7 @@ class VoiceInputView @JvmOverloads constructor(
                 colors.setColor(pClear, ColorType.KEY_ICON)
                 pClear.setOnClickListener {
                     clearPreview()
-                    KeyboardSwitcher.getInstance().closeVoiceInput()
+                    KeyboardSwitcher.getInstance().closeVoiceInput("preview_clear_btn")
                 }
             }
         }
@@ -574,7 +574,7 @@ class VoiceInputView @JvmOverloads constructor(
         val wrappedListener = object : KeyboardActionListener by listener {
             override fun onCodeInput(code: Int, x: Int, y: Int, isKeyRepeat: Boolean) {
                 if (code == KeyCode.ALPHA) {
-                    KeyboardSwitcher.getInstance().closeVoiceInput()
+                    KeyboardSwitcher.getInstance().closeVoiceInput("alpha_key")
                     return
                 }
                 flushAndRunKeyAction {
@@ -668,7 +668,8 @@ class VoiceInputView @JvmOverloads constructor(
 
     fun isVoiceActive(): Boolean = isVoiceActive
 
-    fun stopVoiceInput() {
+    @JvmOverloads
+    fun stopVoiceInput(reason: String = "unspecified") {
         if (!isVoiceActive && visibility == GONE && voiceConnection == null && deferredFlushListener == null) return
         val wasActive = isVoiceActive || visibility != GONE || voiceConnection != null
         runDeferredKeyNow()
@@ -698,7 +699,7 @@ class VoiceInputView @JvmOverloads constructor(
             completeFlushDisconnect()
         }
         if (wasActive) {
-            LogCatcher.i(TAG, "Voice input modal dismissed")
+            LogCatcher.i(TAG, "Voice input modal dismissed (reason=$reason)")
             LogCatcher.markComponentActive("VoiceInputModal", "UI", "Dismissed")
         }
     }

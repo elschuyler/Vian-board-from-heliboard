@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.edit
@@ -17,7 +19,9 @@ import helium314.keyboard.settings.isSecurityDestinationRoute
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowActivityManager
 import org.robolectric.shadows.ShadowSystemClock
 import java.time.Duration
 import kotlin.test.BeforeTest
@@ -204,5 +208,86 @@ class StabilizationHardeningTest {
         val reloaded = LogCatcher.getLogs()
         assertTrue(reloaded.any { it.tag == "VoiceInputService" && it.message == "Model warmup breadcrumb test" })
         assertTrue(reloaded.any { it.tag == "WhisperEngine" && it.message == "Memory headroom warning test" })
+    }
+
+    @Test
+    fun logCatcher_persistsStartupLifecycleWorkerAndProcessExitBreadcrumbs() {
+        LogCatcher.init(context)
+        LogCatcher.setEnabled(true)
+        LogCatcher.clearLogs()
+        Thread.sleep(100)
+
+        LogCatcher.i("startup", "Starting test process")
+        LogCatcher.i("LatinIME_Lifecycle", "IME window hidden (showing=false)")
+        LogCatcher.i("WhisperWorkerService", "Worker registered in :voice (PID: 9999)")
+        LogCatcher.w("ProcessExit", "Previous process exit: reason=LOW_MEMORY(3)")
+        Thread.sleep(200)
+
+        val ringField = LogCatcher::class.java.getDeclaredField("ringBuffer").apply { isAccessible = true }
+        val ring = ringField.get(LogCatcher) as MutableList<*>
+        synchronized(ring) { ring.clear() }
+        assertTrue(LogCatcher.getLogs().isEmpty())
+
+        LogCatcher.init(context)
+        Thread.sleep(250)
+        val reloaded = LogCatcher.getLogs()
+        assertTrue(reloaded.any { it.tag == "startup" && it.message == "Starting test process" })
+        assertTrue(reloaded.any { it.tag == "LatinIME_Lifecycle" && it.message == "IME window hidden (showing=false)" })
+        assertTrue(reloaded.any { it.tag == "WhisperWorkerService" && it.message == "Worker registered in :voice (PID: 9999)" })
+        assertTrue(reloaded.any { it.tag == "ProcessExit" && it.message == "Previous process exit: reason=LOW_MEMORY(3)" })
+    }
+
+    @Test
+    fun logCatcher_recordsHistoricalProcessExitsSkippingExitSelfAndDeduplicating() {
+        LogCatcher.init(context)
+        LogCatcher.setEnabled(true)
+        LogCatcher.clearLogs()
+        Thread.sleep(100)
+
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val shadowAm = Shadows.shadowOf(am)
+
+        val selfExit = ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
+            .setProcessName(context.packageName)
+            .setPid(1001)
+            .setReason(ApplicationExitInfo.REASON_EXIT_SELF)
+            .setTimestamp(1_700_000_000_100L)
+            .build()
+        val lmkdExit = ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
+            .setProcessName(context.packageName)
+            .setPid(1002)
+            .setReason(ApplicationExitInfo.REASON_LOW_MEMORY)
+            .setStatus(9)
+            .setImportance(ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE)
+            .setPss(112L * 1024L)
+            .setRss(240L * 1024L)
+            .setTimestamp(1_700_000_005_000L)
+            .build()
+        val workerCrash = ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
+            .setProcessName("${context.packageName}:voice")
+            .setPid(1003)
+            .setReason(ApplicationExitInfo.REASON_CRASH_NATIVE)
+            .setStatus(11)
+            .setImportance(ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE)
+            .setPss(80L * 1024L)
+            .setRss(150L * 1024L)
+            .setTimestamp(1_700_000_010_000L)
+            .build()
+
+        shadowAm.addApplicationExitInfo(workerCrash)
+        shadowAm.addApplicationExitInfo(lmkdExit)
+        shadowAm.addApplicationExitInfo(selfExit)
+
+        LogCatcher.recordHistoricalProcessExits(context)
+
+        val exitLogs = LogCatcher.getLogs().filter { it.tag == "ProcessExit" }
+        assertEquals(2, exitLogs.size)
+        assertFalse(exitLogs.any { it.message.contains("EXIT_SELF") })
+        assertTrue(exitLogs[0].level == 'W' && exitLogs[0].message.contains("reason=LOW_MEMORY(3)") && exitLogs[0].message.contains("pssMB=112"))
+        assertTrue(exitLogs[1].level == 'E' && exitLogs[1].message.contains("reason=CRASH_NATIVE(5)") && exitLogs[1].message.contains(":voice"))
+
+        // Second invocation with identical timestamps must be deduplicated cleanly
+        LogCatcher.recordHistoricalProcessExits(context)
+        assertEquals(2, LogCatcher.getLogs().count { it.tag == "ProcessExit" })
     }
 }

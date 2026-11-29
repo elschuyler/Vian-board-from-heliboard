@@ -1,11 +1,15 @@
 package helium314.keyboard.latin.utils
 
+import android.annotation.SuppressLint
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.ContentValues
 import android.content.Context
 import android.os.Build
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
+import androidx.annotation.RequiresApi
 import helium314.keyboard.latin.BuildConfig
 import java.io.File
 import java.io.FileOutputStream
@@ -38,6 +42,7 @@ object LogCatcher {
     private const val ACTIVE_LOG_FILE = "vianboard_active.log"
     private const val ROTATION_SIZE_BYTES = 2L * 1024L * 1024L // 2 MB
     private const val STARTUP_RELOAD_MAX_ENTRIES = 60
+    private const val PREF_LAST_EXIT_TS = "pref_log_keeper_last_exit_ts"
 
     @Volatile
     private var isEnabled = true
@@ -64,10 +69,14 @@ object LogCatcher {
         "VoiceInputService",
         "WhisperEngine",
         "WhisperWorkerClient",
+        "WhisperWorkerService",
         "AudioRecordPipeline",
         "VoiceInputView",
         "VoiceInputConnection",
-        "VaultSessionManager"
+        "VaultSessionManager",
+        "startup",
+        "LatinIME_Lifecycle",
+        "ProcessExit"
     )
 
     private val HIGH_FREQUENCY_TYPING_TAGS = arrayOf(
@@ -167,6 +176,90 @@ object LogCatcher {
         markComponentActive("System", "Core", "Initialized")
         markComponentActive("LogCatcher", "Diagnostic", "Active")
         loadPersistedBreadcrumbsAsync(appCtx)
+        recordHistoricalProcessExitsAsync(appCtx)
+    }
+
+    private fun recordHistoricalProcessExitsAsync(ctx: Context) {
+        executeDiskTask {
+            recordHistoricalProcessExits(ctx)
+        }
+    }
+
+    internal fun recordHistoricalProcessExits(ctx: Context) {
+        if (!isEnabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        recordHistoricalProcessExitsApi30(ctx)
+    }
+
+    @SuppressLint("InlinedApi")
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun recordHistoricalProcessExitsApi30(ctx: Context) {
+        val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
+        val reasons = try {
+            am.getHistoricalProcessExitReasons(ctx.packageName, 0, 8)
+        } catch (e: Exception) {
+            android.util.Log.w("LogCatcher", "Failed reading historical process exits", e)
+            return
+        }
+        if (reasons.isEmpty()) return
+        val prefs = ctx.getSharedPreferences("${ctx.packageName}_preferences", Context.MODE_PRIVATE)
+        val lastRecordedTs = prefs.getLong(PREF_LAST_EXIT_TS, 0L)
+        val newExits = reasons.filter { it.timestamp > lastRecordedTs }.sortedBy { it.timestamp }
+        if (newExits.isEmpty()) return
+
+        var maxSeenTs = lastRecordedTs
+        for (info in newExits) {
+            if (info.timestamp > maxSeenTs) maxSeenTs = info.timestamp
+            val reasonCode = info.reason
+            if (reasonCode == ApplicationExitInfo.REASON_EXIT_SELF) continue
+            val reasonLabel = formatProcessExitReason(reasonCode)
+            val level = when (reasonCode) {
+                ApplicationExitInfo.REASON_CRASH,
+                ApplicationExitInfo.REASON_CRASH_NATIVE,
+                ApplicationExitInfo.REASON_ANR -> 'E'
+                ApplicationExitInfo.REASON_LOW_MEMORY,
+                ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
+                ApplicationExitInfo.REASON_SIGNALED,
+                ApplicationExitInfo.REASON_FREEZER,
+                ApplicationExitInfo.REASON_DEPENDENCY_DIED,
+                ApplicationExitInfo.REASON_INITIALIZATION_FAILURE,
+                ApplicationExitInfo.REASON_OTHER,
+                ApplicationExitInfo.REASON_UNKNOWN -> 'W'
+                else -> 'I'
+            }
+            val processName = info.processName.ifBlank { ctx.packageName }
+            val pssMb = info.pss / 1024L
+            val rssMb = info.rss / 1024L
+            val exitTime = exportFormatLocal.get()?.format(Date(info.timestamp)) ?: info.timestamp.toString()
+            val msg = "Previous process exit: process=$processName, pid=${info.pid}, " +
+                "reason=$reasonLabel($reasonCode), status=${info.status}, importance=${info.importance}, " +
+                "pssMB=$pssMb, rssMB=$rssMb, at=$exitTime"
+            log(level, "ProcessExit", msg)
+        }
+        if (maxSeenTs > lastRecordedTs) {
+            prefs.edit().putLong(PREF_LAST_EXIT_TS, maxSeenTs).apply()
+        }
+    }
+
+    @SuppressLint("InlinedApi")
+    internal fun formatProcessExitReason(reason: Int): String = when (reason) {
+        ApplicationExitInfo.REASON_UNKNOWN -> "UNKNOWN"
+        ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
+        ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
+        ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
+        ApplicationExitInfo.REASON_CRASH -> "CRASH"
+        ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
+        ApplicationExitInfo.REASON_ANR -> "ANR"
+        ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INITIALIZATION_FAILURE"
+        ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "PERMISSION_CHANGE"
+        ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
+        ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+        ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
+        ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY_DIED"
+        ApplicationExitInfo.REASON_OTHER -> "OTHER"
+        ApplicationExitInfo.REASON_FREEZER -> "FREEZER"
+        ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE -> "PACKAGE_STATE_CHANGE"
+        ApplicationExitInfo.REASON_PACKAGE_UPDATED -> "PACKAGE_UPDATED"
+        else -> "REASON_$reason"
     }
 
     private fun loadPersistedBreadcrumbsAsync(ctx: Context) {
