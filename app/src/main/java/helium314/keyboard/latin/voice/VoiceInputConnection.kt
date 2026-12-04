@@ -51,6 +51,7 @@ class VoiceInputConnection(
     private var serviceMessenger: Messenger? =
         null
     private var isBound: Boolean = false
+    private var isConnecting: Boolean = false
     private var pendingStartGain: Int? = null
 
     private val deathRecipient =
@@ -67,6 +68,7 @@ class VoiceInputConnection(
             )
             serviceMessenger = null
             isBound = false
+            isConnecting = false
             listener.onError(
                 "Engine stopped"
             )
@@ -88,6 +90,7 @@ class VoiceInputConnection(
                     )
                     serviceMessenger = null
                     isBound = false
+                    isConnecting = false
                     pendingStartGain = null
                     listener.onError(
                         "Voice service unavailable"
@@ -106,6 +109,7 @@ class VoiceInputConnection(
                 val messenger = Messenger(service)
                 serviceMessenger = messenger
                 isBound = true
+                isConnecting = false
 
                 try {
                     service.linkToDeath(
@@ -142,6 +146,7 @@ class VoiceInputConnection(
                     )
                     serviceMessenger = null
                     isBound = false
+                    isConnecting = false
                     listener.onError(
                         "Voice service failure: " +
                             "${e.message}"
@@ -164,6 +169,7 @@ class VoiceInputConnection(
                 )
                 serviceMessenger = null
                 isBound = false
+                isConnecting = false
                 listener.onStateChanged(
                     VoiceIpcProtocol
                         .ServiceState.IDLE
@@ -173,7 +179,8 @@ class VoiceInputConnection(
 
     fun connectAndStart(gainMultiplier: Int) {
         pendingStartGain = gainMultiplier
-        if (!isBound) {
+        if (!isBound && !isConnecting) {
+            isConnecting = true
             LogCatcher.i(
                 TAG,
                 "Binding to VoiceInputService " +
@@ -192,6 +199,7 @@ class VoiceInputConnection(
                     Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT
                 )
                 if (!bound) {
+                    isConnecting = false
                     LogCatcher.e(
                         TAG,
                         "bindService returned " +
@@ -204,6 +212,7 @@ class VoiceInputConnection(
                     )
                 }
             } catch (t: Throwable) {
+                isConnecting = false
                 LogCatcher.e(
                     TAG,
                     "Failed to bind " +
@@ -215,6 +224,8 @@ class VoiceInputConnection(
                         "service: ${t.message}"
                 )
             }
+        } else if (isConnecting && serviceMessenger == null) {
+            // Handshake already in flight; pendingStartGain updated cleanly without duplicate bindService
         } else {
             serviceMessenger?.let { messenger ->
                 try {
@@ -253,7 +264,26 @@ class VoiceInputConnection(
         }
     }
 
+    fun trimBackend() {
+        val messenger = serviceMessenger ?: return
+        try {
+            val msg = Message.obtain(
+                null,
+                VoiceIpcProtocol.CMD_TRIM_MEMORY
+            )
+            messenger.send(msg)
+        } catch (e: Exception) {
+            LogCatcher.w(
+                TAG,
+                "Failed to send trimBackend command: " +
+                    "${e.message}"
+            )
+        }
+    }
+
     fun isConnected(): Boolean = isBound && serviceMessenger != null
+
+    fun isConnectedOrConnecting(): Boolean = isBound || isConnecting
 
     fun resume() {
         val messenger = serviceMessenger
@@ -317,7 +347,7 @@ class VoiceInputConnection(
 
     fun stopAndDisconnect() {
         pendingStartGain = null
-        if (isBound) {
+        if (isBound || isConnecting) {
             serviceMessenger?.let { messenger ->
                 try {
                     val unregisterMsg =
@@ -357,6 +387,7 @@ class VoiceInputConnection(
             } catch (_: Exception) {
             }
             isBound = false
+            isConnecting = false
             serviceMessenger = null
             LogCatcher.markComponentInactive(
                 COMPONENT_NAME,

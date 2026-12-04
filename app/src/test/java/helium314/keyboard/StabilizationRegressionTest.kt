@@ -281,6 +281,8 @@ class StabilizationRegressionTest {
 
         try {
             switcher.setVoiceInputKeyboard()
+            // Settle Robolectric's async bindService callback before injecting synthetic engine events
+            org.robolectric.shadows.ShadowLooper.runUiThreadTasks()
             val voiceView = switcher.voiceInputView!!
             val committed = mutableListOf<String>()
             val baseListener = ime.mKeyboardActionListener

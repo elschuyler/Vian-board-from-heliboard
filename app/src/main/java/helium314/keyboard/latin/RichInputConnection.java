@@ -12,6 +12,7 @@ import android.content.Context;
 import android.inputmethodservice.InputMethodService;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.text.SpannableStringBuilder;
 import android.text.TextUtils;
@@ -76,7 +77,8 @@ public final class RichInputConnection implements PrivateCommandPerformer {
      * The amount of time a {@link #getTextBeforeCursor} or {@link #getTextAfterCursor} call needs
      * to take for the keyboard to enter the {@link #hasSlowInputConnection} state.
      */
-    private static final long SLOW_INPUT_CONNECTION_ON_PARTIAL_RELOAD_MS = 800;
+    private static final long SLOW_INPUT_CONNECTION_ON_PARTIAL_RELOAD_MS = 450;
+    private static final long POST_COMMIT_SLOW_IC_WINDOW_MS = 1500;
 
     private static final int OPERATION_GET_TEXT_BEFORE_CURSOR = 0;
     private static final int OPERATION_GET_TEXT_AFTER_CURSOR = 1;
@@ -92,7 +94,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
      * The amount of time the keyboard will persist in the {@link #hasSlowInputConnection} state
      * after observing a slow InputConnection event.
      */
-    private static final long SLOW_INPUTCONNECTION_PERSIST_MS = TimeUnit.SECONDS.toMillis(1);
+    private static final long SLOW_INPUTCONNECTION_PERSIST_MS = TimeUnit.SECONDS.toMillis(5);
 
     /**
      * This variable contains an expected value for the selection start position. This is where the
@@ -102,16 +104,17 @@ public final class RichInputConnection implements PrivateCommandPerformer {
      * It's not really the selection start position: the selection start may not be there yet, and
      * in some cases, it may never arrive there.
      */
-    private int mExpectedSelStart = INVALID_CURSOR_POSITION; // in chars, not code points
+    private volatile int mExpectedSelStart = INVALID_CURSOR_POSITION; // in chars, not code points
     /**
      * The expected selection end.  Only differs from mExpectedSelStart if a non-empty selection is
      * expected.  The same caveats as mExpectedSelStart apply.
      */
-    private int mExpectedSelEnd = INVALID_CURSOR_POSITION; // in chars, not code points
+    private volatile int mExpectedSelEnd = INVALID_CURSOR_POSITION; // in chars, not code points
     /**
      * Generation counter for selection and text updates initiated by the keyboard.
      */
     private int mSelectionUpdateGeneration = 0;
+    private final Object mCacheLock = new Object();
     /**
      * This contains the committed text immediately preceding the cursor and the composing
      * text, if any. It is refreshed when the cursor moves by calling upon the TextView.
@@ -130,13 +133,15 @@ public final class RichInputConnection implements PrivateCommandPerformer {
 
     private final InputMethodService mParent;
     private InputConnection mIC;
-    private int mNestLevel;
+    private volatile int mNestLevel;
     private long mBatchEditStartTime = 0;
+    private long mLastCommitTimeMs = 0L;
+    private int mPreCommitSelStart = INVALID_CURSOR_POSITION;
 
     /**
      * The timestamp of the last slow InputConnection operation
      */
-    private long mLastSlowInputConnectionTime = -SLOW_INPUTCONNECTION_PERSIST_MS;
+    private volatile long mLastSlowInputConnectionTime = -SLOW_INPUTCONNECTION_PERSIST_MS;
 
     public RichInputConnection(final InputMethodService parent) {
         mParent = parent;
@@ -159,6 +164,8 @@ public final class RichInputConnection implements PrivateCommandPerformer {
 
     public void onStartInput() {
         mLastSlowInputConnectionTime = -SLOW_INPUTCONNECTION_PERSIST_MS;
+        mLastCommitTimeMs = 0L;
+        mPreCommitSelStart = INVALID_CURSOR_POSITION;
     }
 
     private void checkConsistencyForDebug() {
@@ -170,8 +177,10 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         final ExtractedText et = mIC.getExtractedText(r, 0);
         final CharSequence beforeCursor = getTextBeforeCursor(Constants.EDITOR_CONTENTS_CACHE_SIZE,
                 0);
-        final StringBuilder internal = new StringBuilder(mCommittedTextBeforeComposingText)
-                .append(mComposingText);
+        final StringBuilder internal = new StringBuilder();
+        synchronized (mCacheLock) {
+            internal.append(mCommittedTextBeforeComposingText).append(mComposingText);
+        }
         if (null == et || null == beforeCursor) return;
         final int actualLength = Math.min(beforeCursor.length(), internal.length());
         if (internal.length() > actualLength) {
@@ -223,7 +232,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
 
     public boolean isBatchEdit() {
         if (mNestLevel > 0) {
-            if (SystemClock.uptimeMillis() - mBatchEditStartTime > 1000) {
+            if (SystemClock.uptimeMillis() - mBatchEditStartTime > 3000) {
                 Log.w(TAG, "Watchdog: Batch edit hung for " + (SystemClock.uptimeMillis() - mBatchEditStartTime) + " ms (nestLevel=" + mNestLevel + "). Force resetting.");
                 forceResetBatchEdit();
                 return false;
@@ -267,7 +276,11 @@ public final class RichInputConnection implements PrivateCommandPerformer {
     public boolean resetCachesUponCursorMoveAndReturnSuccess(final int newSelStart,
             final int newSelEnd, final boolean shouldFinishComposition) {
         mSelectionUpdateGeneration++;
-        mComposingText.setLength(0);
+        mLastCommitTimeMs = 0L;
+        mPreCommitSelStart = INVALID_CURSOR_POSITION;
+        synchronized (mCacheLock) {
+            mComposingText.setLength(0);
+        }
         final boolean didReloadTextSuccessfully = reloadTextCache();
         if (!didReloadTextSuccessfully) {
             Log.d(TAG, "Will try to retrieve text later.");
@@ -297,11 +310,13 @@ public final class RichInputConnection implements PrivateCommandPerformer {
      * @return true if successful
      */
     private boolean reloadTextCache() {
-        mCommittedTextBeforeComposingText.setLength(0);
-        // Clearing composing text was not in original AOSP and OpenBoard, but why? should actually
-        // be necessary when reloading text. Only when called by setSelection, mComposingText isn't
-        // always empty, but looks like things still work normally
-        mComposingText.setLength(0);
+        synchronized (mCacheLock) {
+            mCommittedTextBeforeComposingText.setLength(0);
+            // Clearing composing text was not in original AOSP and OpenBoard, but why? should actually
+            // be necessary when reloading text. Only when called by setSelection, mComposingText isn't
+            // always empty, but looks like things still work normally
+            mComposingText.setLength(0);
+        }
         mIC = mParent.getCurrentInputConnection();
         // Call upon the inputconnection directly since our own method is using the cache, and
         // we want to refresh it.
@@ -320,7 +335,9 @@ public final class RichInputConnection implements PrivateCommandPerformer {
             Log.w(TAG, "Laggy editor connection: fell back to cursor position " + mExpectedSelStart);
             return false;
         }
-        mCommittedTextBeforeComposingText.append(textBeforeCursor);
+        synchronized (mCacheLock) {
+            mCommittedTextBeforeComposingText.append(textBeforeCursor);
+        }
         return true;
     }
 
@@ -346,8 +363,10 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         // TODO: this is not correct! The cursor is not necessarily after the composing text.
         // In the practice right now this is only called when input ends so it will be reset so
         // it works, but it's wrong and should be fixed.
-        mCommittedTextBeforeComposingText.append(mComposingText);
-        mComposingText.setLength(0);
+        synchronized (mCacheLock) {
+            mCommittedTextBeforeComposingText.append(mComposingText);
+            mComposingText.setLength(0);
+        }
         if (isConnected()) {
             mIC.finishComposingText();
         }
@@ -369,13 +388,25 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug();
         if (DebugFlags.DEBUG_ENABLED)
             Log.d(TAG, "committing "+text.length()+" characters");
-        mCommittedTextBeforeComposingText.append(text);
-        // TODO: the following is exceedingly error-prone. Right now when the cursor is in the
-        //  middle of the composing word mComposingText only holds the part of the composing text
-        //  that is before the cursor, so this actually works, but it's terribly confusing. Fix this.
-        mExpectedSelStart += text.length() - mComposingText.length();
-        mExpectedSelEnd = mExpectedSelStart;
-        mComposingText.setLength(0);
+        final int preCommitStart;
+        synchronized (mCacheLock) {
+            final int composingLen = mComposingText.length();
+            preCommitStart = Math.max(0, mExpectedSelStart - composingLen);
+            mCommittedTextBeforeComposingText.append(text);
+            // TODO: the following is exceedingly error-prone. Right now when the cursor is in the
+            //  middle of the composing word mComposingText only holds the part of the composing text
+            //  that is before the cursor, so this actually works, but it's terribly confusing. Fix this.
+            mExpectedSelStart += text.length() - composingLen;
+            mExpectedSelEnd = mExpectedSelStart;
+            mComposingText.setLength(0);
+        }
+        final long now = SystemClock.uptimeMillis();
+        if (now - mLastCommitTimeMs > POST_COMMIT_SLOW_IC_WINDOW_MS || mPreCommitSelStart < 0) {
+            mPreCommitSelStart = preCommitStart;
+        } else {
+            mPreCommitSelStart = Math.min(mPreCommitSelStart, preCommitStart);
+        }
+        mLastCommitTimeMs = now;
         if (isConnected()) {
             mTempObjectForCommitText.clear();
             mTempObjectForCommitText.append(text);
@@ -439,21 +470,25 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         if (!isConnected()) {
             return Constants.TextUtils.CAP_MODE_OFF;
         }
-        if (!TextUtils.isEmpty(mComposingText)) {
-            if (hasSpaceBefore) {
-                // If we have some composing text and a space before, then we should have
-                // MODE_CHARACTERS and MODE_WORDS on.
-                return (TextUtils.CAP_MODE_CHARACTERS | TextUtils.CAP_MODE_WORDS) & inputType;
+        final boolean isCommittedEmpty;
+        synchronized (mCacheLock) {
+            if (!TextUtils.isEmpty(mComposingText)) {
+                if (hasSpaceBefore) {
+                    // If we have some composing text and a space before, then we should have
+                    // MODE_CHARACTERS and MODE_WORDS on.
+                    return (TextUtils.CAP_MODE_CHARACTERS | TextUtils.CAP_MODE_WORDS) & inputType;
+                }
+                // We have some composing text - we should be in MODE_CHARACTERS only.
+                return TextUtils.CAP_MODE_CHARACTERS & inputType;
             }
-            // We have some composing text - we should be in MODE_CHARACTERS only.
-            return TextUtils.CAP_MODE_CHARACTERS & inputType;
+            isCommittedEmpty = TextUtils.isEmpty(mCommittedTextBeforeComposingText);
         }
         // TODO: this will generally work, but there may be cases where the buffer contains SOME
         //  information but not enough to determine the caps mode accurately. This may happen after
         //  heavy pressing of delete, for example DEFAULT_TEXT_CACHE_SIZE - 5 times or so.
         //  getCapsMode should be updated to be able to return a "not enough info" result so that
         //  we can get more context only when needed.
-        if (TextUtils.isEmpty(mCommittedTextBeforeComposingText) && 0 != mExpectedSelStart) {
+        if (isCommittedEmpty && 0 != mExpectedSelStart) {
             if (!reloadTextCache()) {
                 Log.w(TAG, "Unable to connect to the editor. "
                         + "Setting caps mode without knowing text.");
@@ -461,52 +496,59 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         }
         // This never calls InputConnection#getCapsMode - in fact, it's a static method that
         // never blocks or initiates IPC.
-        // TODO: don't call #toString() here. Instead, all accesses to
-        //  mCommittedTextBeforeComposingText should be done on the main thread.
-        return CapsModeUtils.getCapsMode(mCommittedTextBeforeComposingText.toString(), inputType,
+        final String committedSnapshot;
+        synchronized (mCacheLock) {
+            committedSnapshot = mCommittedTextBeforeComposingText.toString();
+        }
+        return CapsModeUtils.getCapsMode(committedSnapshot, inputType,
                 spacingAndPunctuations, hasSpaceBefore);
     }
 
     public int getCodePointBeforeCursor() {
-        final CharSequence text = mComposingText.length() == 0 ? mCommittedTextBeforeComposingText : mComposingText;
-        final int length = text.length();
-        if (length < 1) return Constants.NOT_A_CODE;
-        return Character.codePointBefore(text, length);
+        synchronized (mCacheLock) {
+            final CharSequence text = mComposingText.length() == 0 ? mCommittedTextBeforeComposingText : mComposingText;
+            final int length = text.length();
+            if (length < 1) return Constants.NOT_A_CODE;
+            return Character.codePointBefore(text, length);
+        }
     }
 
     public int getCharBeforeBeforeCursor() {
-        if (mComposingText.length() >= 2) return mComposingText.charAt(mComposingText.length() - 2);
-        final int length = mCommittedTextBeforeComposingText.length();
-        if (mComposingText.length() == 1) {
-            if (length < 1) return Constants.NOT_A_CODE;
-            return mCommittedTextBeforeComposingText.charAt(length - 1);
+        synchronized (mCacheLock) {
+            if (mComposingText.length() >= 2) return mComposingText.charAt(mComposingText.length() - 2);
+            final int length = mCommittedTextBeforeComposingText.length();
+            if (mComposingText.length() == 1) {
+                if (length < 1) return Constants.NOT_A_CODE;
+                return mCommittedTextBeforeComposingText.charAt(length - 1);
+            }
+            if (length < 2) return Constants.NOT_A_CODE;
+            return mCommittedTextBeforeComposingText.charAt(length - 2);
         }
-        if (length < 2) return Constants.NOT_A_CODE;
-        return mCommittedTextBeforeComposingText.charAt(length - 2);
     }
 
     @Nullable public CharSequence getTextBeforeCursor(final int n, final int flags) {
-        final int cachedLength = mCommittedTextBeforeComposingText.length() + mComposingText.length();
-        // If we have enough characters to satisfy the request, or if we have all characters in
-        // the text field, then we can return the cached version right away.
-        // However, if we don't have an expected cursor position, then we should always
-        // go fetch the cache again (as it happens, INVALID_CURSOR_POSITION < 0, so we need to
-        // test for this explicitly)
-        if (INVALID_CURSOR_POSITION != mExpectedSelStart
-                && (cachedLength >= n || cachedLength >= mExpectedSelStart)) {
-            final StringBuilder s = new StringBuilder(mCommittedTextBeforeComposingText.toString());
-            // We call #toString() here to create a temporary object.
-            // In some situations, this method is called on a worker thread, and it's possible
-            // the main thread touches the contents of mComposingText while this worker thread
-            // is suspended, because mComposingText is a StringBuilder. This may lead to crashes,
-            // so we call #toString() on it. That will result in the return value being strictly
-            // speaking wrong, but since this is used for basing bigram probability off, and
-            // it's only going to matter for one getSuggestions call, it's fine in the practice.
-            s.append(mComposingText.toString());
-            if (s.length() > n) {
-                s.delete(0, s.length() - n);
+        final StringBuilder cachedSnapshot;
+        synchronized (mCacheLock) {
+            final int cachedLength = mCommittedTextBeforeComposingText.length() + mComposingText.length();
+            // If we have enough characters to satisfy the request, or if we have all characters in
+            // the text field, then we can return the cached version right away.
+            // However, if we don't have an expected cursor position, then we should always
+            // go fetch the cache again (as it happens, INVALID_CURSOR_POSITION < 0, so we need to
+            // test for this explicitly)
+            if (INVALID_CURSOR_POSITION != mExpectedSelStart
+                    && (cachedLength >= n || cachedLength >= mExpectedSelStart)) {
+                cachedSnapshot = new StringBuilder(cachedLength);
+                cachedSnapshot.append(mCommittedTextBeforeComposingText);
+                cachedSnapshot.append(mComposingText);
+            } else {
+                cachedSnapshot = null;
             }
-            return s;
+        }
+        if (cachedSnapshot != null) {
+            if (cachedSnapshot.length() > n) {
+                cachedSnapshot.delete(0, cachedSnapshot.length() - n);
+            }
+            return cachedSnapshot;
         }
         return getTextBeforeCursorAndDetectLaggyConnection(
                 OPERATION_GET_TEXT_BEFORE_CURSOR,
@@ -524,26 +566,31 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         final CharSequence result = mIC.getTextBeforeCursor(n, flags);
         detectLaggyConnection(operation, timeout, startTime);
 
-        // only do the consistency check if we actually have text (i.e. we're not coming from some reload / reset)
-        if ((mCommittedTextBeforeComposingText.length() > 0 || mComposingText.length() > 0)
-                && result != null && !checkTextBeforeCursorConsistency(result)) {
-            // inconsistent state can occur for (at least) two reasons
-            // 1. the app actively changes text field content, e.g. joplin when deleting list markers like "2."
-            // 2. the app has outdated contents in the text field, e.g. com.farmerbb.notepad returns the
-            //     just deleted char right after deletion, instead of the correct one
-            //     todo: understand where this inconsistent state comes from, is it really the other app's fault, or is it HeliBoard?
-            Log.w(TAG, "cached text out of sync, reloading");
-            reloadCursorPosition();
-            reloadTextCache();
+        // Only run the consistency reload on the main UI thread when connection is healthy, not inside
+        // a batch edit, and not actively composing a word. Otherwise an off-thread or slow-IC mismatch
+        // wipes mComposingText mid-word and causes word duplication on commit.
+        if (Looper.myLooper() == Looper.getMainLooper()
+                && !hasSlowInputConnection()
+                && mNestLevel == 0
+                && result != null) {
+            final boolean shouldReload;
+            synchronized (mCacheLock) {
+                final boolean hasCommittedCache = mCommittedTextBeforeComposingText.length() > 0;
+                final boolean isComposing = mComposingText.length() > 0;
+                shouldReload = hasCommittedCache && !isComposing && !checkTextBeforeCursorConsistencyLocked(result);
+            }
+            if (shouldReload) {
+                Log.w(TAG, "cached text out of sync, reloading");
+                reloadCursorPosition();
+                reloadTextCache();
+            }
         }
         return result;
     }
 
     // checks whether the end of cached text before cursor is the same as end of the given CharSequence
-    // this is done to find inconsistencies that arise in some text fields when characters are deleted, but also in some other cases
-    // only checks the end for performance reasons
-    // may need to check more than just the last character, because the text may end in e.g. rrrrr and even there a single car offset should be found
-    private boolean checkTextBeforeCursorConsistency(final CharSequence textField) {
+    // Must be called while holding mCacheLock.
+    private boolean checkTextBeforeCursorConsistencyLocked(final CharSequence textField) {
         final int lastIndex = textField.length() - 1;
         if (lastIndex == -1) return true;
         final char lastChar = textField.charAt(lastIndex);
@@ -559,7 +606,6 @@ public final class RichInputConnection implements PrivateCommandPerformer {
                 // take last char from mCommittedTextBeforeComposingText, consider composing length
                 final int index = mCommittedTextBeforeComposingText.length() - 1 - (i - composingLength);
                 if (index < mCommittedTextBeforeComposingText.length() && index >= 0)
-                    // todo: this can still cause an exception if mCommittedTextBeforeComposingText changes just at the right time (different threads!)
                     currentCachedChar = mCommittedTextBeforeComposingText.charAt(index);
                 else return lastIndex > 100; // still let it pass if the same character is repeated many times, but cached text too short
             }
@@ -601,10 +647,6 @@ public final class RichInputConnection implements PrivateCommandPerformer {
             Log.w(TAG, "Slow InputConnection: " + operationName + " took " + duration + " ms.");
             StatsUtils.onInputConnectionLaggy(operation, duration);
             mLastSlowInputConnectionTime = SystemClock.uptimeMillis();
-        } else if (duration < timeout / 5 && hasSlowInputConnection()) {
-            // we have a fast connection now, clear the laggy state immediately
-            mLastSlowInputConnectionTime = -SLOW_INPUTCONNECTION_PERSIST_MS;
-            Log.d(TAG, "InputConnection: fast now, reset laggy state");
         }
     }
 
@@ -616,24 +658,26 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         //  come here in this case, but we need to fix this.
         if (DebugFlags.DEBUG_ENABLED)
             Log.d(TAG, "deleting "+beforeLength+" characters before cursor");
-        final int remainingChars = mComposingText.length() - beforeLength;
-        if (remainingChars >= 0) {
-            mComposingText.setLength(remainingChars);
-        } else {
-            mComposingText.setLength(0);
-            // Never cut under 0
-            final int len = Math.max(mCommittedTextBeforeComposingText.length()
-                    + remainingChars, 0);
-            mCommittedTextBeforeComposingText.setLength(len);
-        }
-        if (mExpectedSelStart > beforeLength) {
-            mExpectedSelStart -= beforeLength;
-            mExpectedSelEnd -= beforeLength;
-        } else {
-            // There are fewer characters before the cursor in the buffer than we are being asked to
-            // delete. Only delete what is there, and update the end with the amount deleted.
-            mExpectedSelEnd -= mExpectedSelStart;
-            mExpectedSelStart = 0;
+        synchronized (mCacheLock) {
+            final int remainingChars = mComposingText.length() - beforeLength;
+            if (remainingChars >= 0) {
+                mComposingText.setLength(remainingChars);
+            } else {
+                mComposingText.setLength(0);
+                // Never cut under 0
+                final int len = Math.max(mCommittedTextBeforeComposingText.length()
+                        + remainingChars, 0);
+                mCommittedTextBeforeComposingText.setLength(len);
+            }
+            if (mExpectedSelStart > beforeLength) {
+                mExpectedSelStart -= beforeLength;
+                mExpectedSelEnd -= beforeLength;
+            } else {
+                // There are fewer characters before the cursor in the buffer than we are being asked to
+                // delete. Only delete what is there, and update the end with the amount deleted.
+                mExpectedSelEnd -= mExpectedSelStart;
+                mExpectedSelStart = 0;
+            }
         }
         if (isConnected()) {
             mIC.deleteSurroundingText(beforeLength, 0);
@@ -670,44 +714,46 @@ public final class RichInputConnection implements PrivateCommandPerformer {
             // racy and has unpredictable results, but for backward compatibility we continue
             // sending the key events for only Enter and Backspace because some applications
             // mistakenly catch them to do some stuff.
-            switch (keyEvent.getKeyCode()) {
-            case KeyEvent.KEYCODE_ENTER:
-                mCommittedTextBeforeComposingText.append("\n");
-                mExpectedSelStart += 1;
-                mExpectedSelEnd = mExpectedSelStart;
-                break;
-            case KeyEvent.KEYCODE_DEL:
-                if (0 == mComposingText.length()) {
-                    if (mCommittedTextBeforeComposingText.length() > 0) {
-                        mCommittedTextBeforeComposingText.delete(
-                                mCommittedTextBeforeComposingText.length() - 1,
-                                mCommittedTextBeforeComposingText.length());
-                    }
-                } else {
-                    mComposingText.delete(mComposingText.length() - 1, mComposingText.length());
-                }
-                if (mExpectedSelStart > 0 && mExpectedSelStart == mExpectedSelEnd) {
-                    // TODO: Handle surrogate pairs.
-                    mExpectedSelStart -= 1;
-                }
-                mExpectedSelEnd = mExpectedSelStart;
-                break;
-            case KeyEvent.KEYCODE_UNKNOWN:
-                if (null != keyEvent.getCharacters()) {
-                    mCommittedTextBeforeComposingText.append(keyEvent.getCharacters());
-                    mExpectedSelStart += keyEvent.getCharacters().length();
+            synchronized (mCacheLock) {
+                switch (keyEvent.getKeyCode()) {
+                case KeyEvent.KEYCODE_ENTER:
+                    mCommittedTextBeforeComposingText.append("\n");
+                    mExpectedSelStart += 1;
                     mExpectedSelEnd = mExpectedSelStart;
+                    break;
+                case KeyEvent.KEYCODE_DEL:
+                    if (0 == mComposingText.length()) {
+                        if (mCommittedTextBeforeComposingText.length() > 0) {
+                            mCommittedTextBeforeComposingText.delete(
+                                    mCommittedTextBeforeComposingText.length() - 1,
+                                    mCommittedTextBeforeComposingText.length());
+                        }
+                    } else {
+                        mComposingText.delete(mComposingText.length() - 1, mComposingText.length());
+                    }
+                    if (mExpectedSelStart > 0 && mExpectedSelStart == mExpectedSelEnd) {
+                        // TODO: Handle surrogate pairs.
+                        mExpectedSelStart -= 1;
+                    }
+                    mExpectedSelEnd = mExpectedSelStart;
+                    break;
+                case KeyEvent.KEYCODE_UNKNOWN:
+                    if (null != keyEvent.getCharacters()) {
+                        mCommittedTextBeforeComposingText.append(keyEvent.getCharacters());
+                        mExpectedSelStart += keyEvent.getCharacters().length();
+                        mExpectedSelEnd = mExpectedSelStart;
+                    }
+                    break;
+                default:
+                    final int codePoint = keyEvent.getUnicodeChar();
+                    if (Character.isISOControl(codePoint))
+                        break; // don't append text if there is no actual text
+                    final String text = StringUtils.newSingleCodePointString(codePoint);
+                    mCommittedTextBeforeComposingText.append(text);
+                    mExpectedSelStart += text.length();
+                    mExpectedSelEnd = mExpectedSelStart;
+                    break;
                 }
-                break;
-            default:
-                final int codePoint = keyEvent.getUnicodeChar();
-                if (Character.isISOControl(codePoint))
-                    break; // don't append text if there is no actual text
-                final String text = StringUtils.newSingleCodePointString(codePoint);
-                mCommittedTextBeforeComposingText.append(text);
-                mExpectedSelStart += text.length();
-                mExpectedSelEnd = mExpectedSelStart;
-                break;
             }
         }
         if (isConnected()) {
@@ -722,20 +768,22 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         final int moveBy = mExpectedSelStart - start; // determine now, as mExpectedSelStart may change in getTextBeforeCursor
         final CharSequence textBeforeCursor =
                 getTextBeforeCursor(Constants.EDITOR_CONTENTS_CACHE_SIZE + (end - start), 0);
-        mCommittedTextBeforeComposingText.setLength(0);
-        // also clear composing text, otherwise we may append existing text
-        // this can happen when we're a little out of sync with the editor
-        mComposingText.setLength(0);
-        if (!TextUtils.isEmpty(textBeforeCursor)) {
-            // The cursor is not necessarily at the end of the composing text, but we have its
-            // position in mExpectedSelStart and mExpectedSelEnd. In this case we want the start
-            // of the text, so we should use mExpectedSelStart. In other words, the composing
-            // text starts (mExpectedSelStart - start) characters before the end of textBeforeCursor
-            final int indexOfStartOfComposingText = Math.max(textBeforeCursor.length() - moveBy, 0);
-            mComposingText.append(textBeforeCursor.subSequence(indexOfStartOfComposingText,
-                    textBeforeCursor.length()));
-            mCommittedTextBeforeComposingText.append(
-                    textBeforeCursor.subSequence(0, indexOfStartOfComposingText));
+        synchronized (mCacheLock) {
+            mCommittedTextBeforeComposingText.setLength(0);
+            // also clear composing text, otherwise we may append existing text
+            // this can happen when we're a little out of sync with the editor
+            mComposingText.setLength(0);
+            if (!TextUtils.isEmpty(textBeforeCursor)) {
+                // The cursor is not necessarily at the end of the composing text, but we have its
+                // position in mExpectedSelStart and mExpectedSelEnd. In this case we want the start
+                // of the text, so we should use mExpectedSelStart. In other words, the composing
+                // text starts (mExpectedSelStart - start) characters before the end of textBeforeCursor
+                final int indexOfStartOfComposingText = Math.max(textBeforeCursor.length() - moveBy, 0);
+                mComposingText.append(textBeforeCursor.subSequence(indexOfStartOfComposingText,
+                        textBeforeCursor.length()));
+                mCommittedTextBeforeComposingText.append(
+                        textBeforeCursor.subSequence(0, indexOfStartOfComposingText));
+            }
         }
         if (isConnected()) {
             mIC.setComposingRegion(start, end);
@@ -748,10 +796,12 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         mSelectionUpdateGeneration++;
         if (DEBUG_BATCH_NESTING) checkBatchEdit();
         if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug();
-        mExpectedSelStart += text.length() - mComposingText.length();
-        mExpectedSelEnd = mExpectedSelStart;
-        mComposingText.setLength(0);
-        mComposingText.append(text);
+        synchronized (mCacheLock) {
+            mExpectedSelStart += text.length() - mComposingText.length();
+            mExpectedSelEnd = mExpectedSelStart;
+            mComposingText.setLength(0);
+            mComposingText.append(text);
+        }
         // TODO: support values of newCursorPosition != 1. At this time, this is never called with
         //  newCursorPosition != 1.
         if (isConnected()) {
@@ -787,6 +837,8 @@ public final class RichInputConnection implements PrivateCommandPerformer {
      */
     public boolean setSelection(final int start, final int end) {
         mSelectionUpdateGeneration++;
+        mLastCommitTimeMs = 0L;
+        mPreCommitSelStart = INVALID_CURSOR_POSITION;
         if (DEBUG_BATCH_NESTING) checkBatchEdit();
         if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug();
         if (DebugFlags.DEBUG_ENABLED)
@@ -871,10 +923,12 @@ public final class RichInputConnection implements PrivateCommandPerformer {
             Log.d(TAG, "committing completion of length "+text.length()); // don't log actual text
         // text should never be null, but just in case, it's better to insert nothing than to crash
         if (null == text) text = "";
-        mCommittedTextBeforeComposingText.append(text);
-        mExpectedSelStart += text.length() - mComposingText.length();
-        mExpectedSelEnd = mExpectedSelStart;
-        mComposingText.setLength(0);
+        synchronized (mCacheLock) {
+            mCommittedTextBeforeComposingText.append(text);
+            mExpectedSelStart += text.length() - mComposingText.length();
+            mExpectedSelEnd = mExpectedSelStart;
+            mComposingText.setLength(0);
+        }
         if (isConnected()) {
             mIC.commitCompletion(completionInfo);
         }
@@ -888,7 +942,20 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         if (!isConnected()) {
             return NgramContext.EMPTY_PREV_WORDS_INFO;
         }
-        final CharSequence prev = getTextBeforeCursor(NUM_CHARS_TO_GET_BEFORE_CURSOR, 0);
+        final CharSequence prev;
+        if (hasSlowInputConnection()) {
+            final StringBuilder snapshot = new StringBuilder();
+            synchronized (mCacheLock) {
+                snapshot.append(mCommittedTextBeforeComposingText);
+                snapshot.append(mComposingText);
+            }
+            if (snapshot.length() > NUM_CHARS_TO_GET_BEFORE_CURSOR) {
+                snapshot.delete(0, snapshot.length() - NUM_CHARS_TO_GET_BEFORE_CURSOR);
+            }
+            prev = snapshot;
+        } else {
+            prev = getTextBeforeCursor(NUM_CHARS_TO_GET_BEFORE_CURSOR, 0);
+        }
         if (DEBUG_PREVIOUS_TEXT && null != prev) {
             final int checkLength = NUM_CHARS_TO_GET_BEFORE_CURSOR - 1;
             final String reference = prev.length() <= checkLength ? prev.toString()
@@ -896,8 +963,10 @@ public final class RichInputConnection implements PrivateCommandPerformer {
             // TODO: right now the following works because mComposingText holds the part of the
             //  composing text that is before the cursor, but this is very confusing. We should
             //  fix it.
-            final StringBuilder internal = new StringBuilder()
-                    .append(mCommittedTextBeforeComposingText).append(mComposingText);
+            final StringBuilder internal = new StringBuilder();
+            synchronized (mCacheLock) {
+                internal.append(mCommittedTextBeforeComposingText).append(mComposingText);
+            }
             if (internal.length() > checkLength) {
                 internal.delete(0, internal.length() - checkLength);
                 if (!(reference.equals(internal.toString()))) {
@@ -939,7 +1008,9 @@ public final class RichInputConnection implements PrivateCommandPerformer {
     }
 
     public boolean hasComposingText() {
-        return mComposingText.length() > 0;
+        synchronized (mCacheLock) {
+            return mComposingText.length() > 0;
+        }
     }
 
     public boolean isCursorTouchingWord(final SpacingAndPunctuations spacingAndPunctuations,
@@ -948,7 +1019,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
             // If what's after the cursor is a word character, then we're touching a word.
             return true;
         }
-        if (mComposingText.length() > 0) {
+        if (hasComposingText()) {
             // a composing region should always count as a word
             return true;
         }
@@ -956,7 +1027,11 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         if (!TextUtils.isEmpty(textBeforeCursor)) {
             return StringUtilsKt.endsWithWordCodepoint(textBeforeCursor.toString(), spacingAndPunctuations);
         }
-        return StringUtilsKt.endsWithWordCodepoint(mCommittedTextBeforeComposingText.toString(), spacingAndPunctuations);
+        final String committedSnapshot;
+        synchronized (mCacheLock) {
+            committedSnapshot = mCommittedTextBeforeComposingText.toString();
+        }
+        return StringUtilsKt.endsWithWordCodepoint(committedSnapshot, spacingAndPunctuations);
     }
 
     public boolean isCursorFollowedByWordCharacter(
@@ -1050,15 +1125,47 @@ public final class RichInputConnection implements PrivateCommandPerformer {
      */
     public boolean isBelatedExpectedUpdate(final int oldSelStart, final int newSelStart,
             final int oldSelEnd, final int newSelEnd, final int composingSpanStart, final int composingSpanEnd) {
+        final int composingLength;
+        synchronized (mCacheLock) {
+            composingLength = mComposingText.length();
+        }
+        final boolean slowIc = hasSlowInputConnection();
+        final boolean laggingComposingDuringSlowIc = slowIc
+                && composingLength > 0
+                && newSelStart == newSelEnd
+                && oldSelStart != mExpectedSelStart;
+        final boolean laggingPostCommitDuringSlowIc = slowIc
+                && composingLength == 0
+                && newSelStart == newSelEnd
+                && oldSelStart != mExpectedSelStart
+                && mLastCommitTimeMs > 0L
+                && (SystemClock.uptimeMillis() - mLastCommitTimeMs) <= POST_COMMIT_SLOW_IC_WINDOW_MS
+                && mPreCommitSelStart >= 0
+                && newSelStart >= mPreCommitSelStart
+                && newSelStart <= mExpectedSelStart;
         // This update is "belated" if we are expecting it. That is, mExpectedSelStart and
         // mExpectedSelEnd match the new values that the TextView is updating TO.
         if (mExpectedSelStart == newSelStart && mExpectedSelEnd == newSelEnd) {
-            if (composingSpanStart >= 0 && composingSpanEnd >= composingSpanStart
-                    && (composingSpanEnd - composingSpanStart < mComposingText.length())) {
+            if (!laggingComposingDuringSlowIc && composingSpanStart >= 0 && composingSpanEnd >= composingSpanStart
+                    && (composingSpanEnd - composingSpanStart < composingLength)) {
                 // composing span is smaller than expected, maybe changed by the app (see #1141)
                 // larger composing span is ok, because mComposingText only contains the word up to the cursor
                 return false;
             }
+            return true;
+        }
+        // Under slow InputConnection, while the editor has not yet caught up to mExpectedSelStart,
+        // treat backward/out-of-order cursor echoes falling inside the active composing range as belated
+        // so fast typing does not reset composition and jump backward.
+        if (laggingComposingDuringSlowIc
+                && mExpectedSelStart >= composingLength
+                && newSelStart >= mExpectedSelStart - composingLength
+                && newSelStart <= mExpectedSelStart) {
+            return true;
+        }
+        // Also treat out-of-order cursor echoes immediately following a commit under slow InputConnection
+        // as belated so delayed IPC updates do not trigger cache reload / resumeSuggestions duplication.
+        if (laggingPostCommitDuringSlowIc) {
             return true;
         }
         // This update is not belated if mExpectedSelStart and mExpectedSelEnd match the old
@@ -1084,15 +1191,21 @@ public final class RichInputConnection implements PrivateCommandPerformer {
      * does not matter too much in the practice.
      */
     public boolean textBeforeCursorLooksLikeURL() {
-        return StringUtils.lastPartLooksLikeURL(mCommittedTextBeforeComposingText);
+        synchronized (mCacheLock) {
+            return StringUtils.lastPartLooksLikeURL(mCommittedTextBeforeComposingText);
+        }
     }
 
     public boolean nonWordCodePointAndNoSpaceBeforeCursor(final SpacingAndPunctuations spacingAndPunctuations) {
-        return StringUtilsKt.nonWordCodePointAndNoSpaceBeforeCursor(mCommittedTextBeforeComposingText, spacingAndPunctuations);
+        synchronized (mCacheLock) {
+            return StringUtilsKt.nonWordCodePointAndNoSpaceBeforeCursor(mCommittedTextBeforeComposingText, spacingAndPunctuations);
+        }
     }
 
     public boolean spaceBeforeCursor() {
-        return mCommittedTextBeforeComposingText.indexOf(" ") != -1;
+        synchronized (mCacheLock) {
+            return mCommittedTextBeforeComposingText.indexOf(" ") != -1;
+        }
     }
 
     public int getCharCountToDeleteBeforeCursor() {
@@ -1106,33 +1219,39 @@ public final class RichInputConnection implements PrivateCommandPerformer {
     }
 
     public boolean hasLetterBeforeLastSpaceBeforeCursor() {
-        return StringUtilsKt.hasLetterBeforeLastSpaceBeforeCursor(mCommittedTextBeforeComposingText);
+        synchronized (mCacheLock) {
+            return StringUtilsKt.hasLetterBeforeLastSpaceBeforeCursor(mCommittedTextBeforeComposingText);
+        }
     }
 
     public boolean wordBeforeCursorMayBeEmail() {
-        return mCommittedTextBeforeComposingText.lastIndexOf(" ") < mCommittedTextBeforeComposingText.lastIndexOf("@");
+        synchronized (mCacheLock) {
+            return mCommittedTextBeforeComposingText.lastIndexOf(" ") < mCommittedTextBeforeComposingText.lastIndexOf("@");
+        }
     }
 
     public CharSequence textBeforeCursorUntilLastWhitespaceOrDoubleSlash() {
-        int startIndex = 0;
-        boolean previousWasSlash = false;
-        for (int i = mCommittedTextBeforeComposingText.length() - 1; i >= 0; i--) {
-            final char c = mCommittedTextBeforeComposingText.charAt(i);
-            if (Character.isWhitespace(c)) {
-                startIndex = i + 1;
-                break;
-            }
-            if (c == '/') {
-                if (previousWasSlash) {
-                    startIndex = i + 2;
+        synchronized (mCacheLock) {
+            int startIndex = 0;
+            boolean previousWasSlash = false;
+            for (int i = mCommittedTextBeforeComposingText.length() - 1; i >= 0; i--) {
+                final char c = mCommittedTextBeforeComposingText.charAt(i);
+                if (Character.isWhitespace(c)) {
+                    startIndex = i + 1;
                     break;
                 }
-                previousWasSlash = true;
-            } else {
-                previousWasSlash = false;
+                if (c == '/') {
+                    if (previousWasSlash) {
+                        startIndex = i + 2;
+                        break;
+                    }
+                    previousWasSlash = true;
+                } else {
+                    previousWasSlash = false;
+                }
             }
+            return mCommittedTextBeforeComposingText.subSequence(startIndex, mCommittedTextBeforeComposingText.length());
         }
-        return mCommittedTextBeforeComposingText.subSequence(startIndex, mCommittedTextBeforeComposingText.length());
     }
 
     /**
@@ -1143,7 +1262,9 @@ public final class RichInputConnection implements PrivateCommandPerformer {
      * long enough for this use.
      */
     public boolean isInsideDoubleQuoteOrAfterDigit() {
-        return StringUtils.isInsideDoubleQuoteOrAfterDigit(mCommittedTextBeforeComposingText);
+        synchronized (mCacheLock) {
+            return StringUtils.isInsideDoubleQuoteOrAfterDigit(mCommittedTextBeforeComposingText);
+        }
     }
 
     /**

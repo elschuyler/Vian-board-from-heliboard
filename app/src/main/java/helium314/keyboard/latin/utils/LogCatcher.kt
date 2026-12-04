@@ -230,9 +230,16 @@ object LogCatcher {
             val pssMb = info.pss / 1024L
             val rssMb = info.rss / 1024L
             val exitTime = exportFormatLocal.get()?.format(Date(info.timestamp)) ?: info.timestamp.toString()
+            val descSuffix = info.description
+                ?.replace('\n', ' ')
+                ?.replace('\r', ' ')
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { ", desc=${it.take(120)}" }
+                ?: ""
             val msg = "Previous process exit: process=$processName, pid=${info.pid}, " +
                 "reason=$reasonLabel($reasonCode), status=${info.status}, importance=${info.importance}, " +
-                "pssMB=$pssMb, rssMB=$rssMb, at=$exitTime"
+                "pssMB=$pssMb, rssMB=$rssMb, at=$exitTime$descSuffix"
             log(level, "ProcessExit", msg)
         }
         if (maxSeenTs > lastRecordedTs) {

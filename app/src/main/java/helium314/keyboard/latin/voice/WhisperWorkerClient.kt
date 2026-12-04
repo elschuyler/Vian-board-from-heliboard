@@ -262,6 +262,10 @@ open class WhisperWorkerClient(
         mainHandler.removeCallbacks(connectTimeoutRunnable)
         unloadModel()
         unbindAndReset()
+        try {
+            context.stopService(Intent(context, WhisperWorkerService::class.java))
+        } catch (_: Throwable) {
+        }
         LogCatcher.markComponentInactive(COMPONENT_NAME, "Unbound")
     }
 

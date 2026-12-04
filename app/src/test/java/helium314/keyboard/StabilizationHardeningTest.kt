@@ -261,6 +261,7 @@ class StabilizationHardeningTest {
             .setImportance(ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE)
             .setPss(112L * 1024L)
             .setRss(240L * 1024L)
+            .setDescription("isolated lmkd kill")
             .setTimestamp(1_700_000_005_000L)
             .build()
         val workerCrash = ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
@@ -283,7 +284,12 @@ class StabilizationHardeningTest {
         val exitLogs = LogCatcher.getLogs().filter { it.tag == "ProcessExit" }
         assertEquals(2, exitLogs.size)
         assertFalse(exitLogs.any { it.message.contains("EXIT_SELF") })
-        assertTrue(exitLogs[0].level == 'W' && exitLogs[0].message.contains("reason=LOW_MEMORY(3)") && exitLogs[0].message.contains("pssMB=112"))
+        assertTrue(
+            exitLogs[0].level == 'W' &&
+                exitLogs[0].message.contains("reason=LOW_MEMORY(3)") &&
+                exitLogs[0].message.contains("pssMB=112") &&
+                exitLogs[0].message.contains("desc=isolated lmkd kill")
+        )
         assertTrue(exitLogs[1].level == 'E' && exitLogs[1].message.contains("reason=CRASH_NATIVE(5)") && exitLogs[1].message.contains(":voice"))
 
         // Second invocation with identical timestamps must be deduplicated cleanly

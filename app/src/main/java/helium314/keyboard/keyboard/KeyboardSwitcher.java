@@ -521,7 +521,9 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
             mPatternUnlockView = null;
         }
         if (activeModalView != mVoiceInputView && mVoiceInputView != null) {
-            mVoiceInputView.stopVoiceInput("lite_mode_single_modal");
+            if (mVoiceInputView.isVoiceActive()) {
+                mVoiceInputView.stopVoiceInput("lite_mode_single_modal");
+            }
             mVoiceInputView.setVisibility(View.GONE);
             detachOptionalModal(mVoiceInputView);
             mVoiceInputView = null;
@@ -1203,8 +1205,8 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
             }
         }
         if (mVoiceInputView != null) {
-            mVoiceInputView.startVoiceInput(mLatinIME.getCurrentInputEditorInfo(), mLatinIME.mKeyboardActionListener);
             mVoiceInputView.setVisibility(View.VISIBLE);
+            mVoiceInputView.startVoiceInput(mLatinIME.getCurrentInputEditorInfo(), mLatinIME.mKeyboardActionListener);
         }
         enforceLiteModeSingleModal(mVoiceInputView);
         syncImeSecureFlag();
@@ -1759,9 +1761,11 @@ public final class KeyboardSwitcher implements KeyboardState.SwitchActions {
         }
         if (mVoiceInputView != null) {
             if (mVoiceInputView.getVisibility() == View.VISIBLE) {
-                mVoiceInputView.pauseVoiceInput();
+                mVoiceInputView.trimBackendOnMemoryPressure();
             } else {
-                mVoiceInputView.stopVoiceInput("trim_memory_hidden");
+                if (!mVoiceInputView.hasPendingFlush()) {
+                    mVoiceInputView.stopVoiceInput("trim_memory_hidden");
+                }
                 detachOptionalModal(mVoiceInputView);
                 mVoiceInputView = null;
             }

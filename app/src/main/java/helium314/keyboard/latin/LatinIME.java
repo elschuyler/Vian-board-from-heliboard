@@ -282,6 +282,9 @@ public class LatinIME extends InputMethodService implements
                     }
                     break;
                 case MSG_RESUME_SUGGESTIONS:
+                    if (msg.arg1 != latinIme.mInputLogic.mConnection.getSelectionUpdateGeneration()) {
+                        break;
+                    }
                     latinIme.mInputLogic.restartSuggestionsOnWordTouchedByCursor(
                             latinIme.mSettings.getCurrent(),
                             latinIme.mKeyboardSwitcher.getCurrentKeyboardScript());
@@ -338,13 +341,14 @@ public class LatinIME extends InputMethodService implements
             if (!latinIme.mSettings.getCurrent().needsToLookupSuggestions()) {
                 return;
             }
+            final int generation = latinIme.mInputLogic.mConnection.getSelectionUpdateGeneration();
             removeMessages(MSG_RESUME_SUGGESTIONS);
             final int message = MSG_RESUME_SUGGESTIONS;
             if (shouldDelay) {
-                sendMessageDelayed(obtainMessage(message),
+                sendMessageDelayed(obtainMessage(message, generation, 0 /* ignored */),
                         mDelayInMillisecondsToUpdateSuggestions);
             } else {
-                sendMessage(obtainMessage(message));
+                sendMessage(obtainMessage(message, generation, 0 /* ignored */));
             }
         }
 
@@ -1019,7 +1023,9 @@ public class LatinIME extends InputMethodService implements
                 // initialSelStart and initialSelEnd sometimes are lying. Make a best effort to
                 // work around this bug.
                 mInputLogic.mConnection.tryFixIncorrectCursorPosition();
-                if (mInputLogic.mConnection.isCursorTouchingWord(currentSettingsValues.mSpacingAndPunctuations, true)) {
+                if (mInputLogic.mConnection.isCursorTouchingWord(
+                        currentSettingsValues.mSpacingAndPunctuations,
+                        !mInputLogic.mConnection.hasSlowInputConnection())) {
                     mHandler.postResumeSuggestions(true /* shouldDelay */);
                 }
                 needToCallLoadKeyboardLater = false;
@@ -1640,7 +1646,9 @@ public class LatinIME extends InputMethodService implements
         InputTransaction completeInputTransaction = mInputLogic.onTextInput(mSettings.getCurrent(),
             event, mKeyboardSwitcher.getKeyboardCapsMode(), mHandler);
         updateStateAfterInputTransaction(completeInputTransaction);
-        mInputLogic.restartSuggestionsOnWordTouchedByCursor(mSettings.getCurrent(), mKeyboardSwitcher.getCurrentKeyboardScript());
+        if (!mInputLogic.mConnection.hasSlowInputConnection()) {
+            mInputLogic.restartSuggestionsOnWordTouchedByCursor(mSettings.getCurrent(), mKeyboardSwitcher.getCurrentKeyboardScript());
+        }
         mKeyboardSwitcher.onEvent(event, getCurrentAutoCapsState(), getCurrentRecapitalizeState());
     }
 
@@ -1717,27 +1725,16 @@ public class LatinIME extends InputMethodService implements
             }
 
             kotlin.Pair<VaultEntry, Integer> privacyMatch = null;
+            String matchSource = null;
             if (!isSuppressed) {
-                // Interconnected Awakening: Use dictionary / prediction engine output to awaken Privacy Vault
-                // Check if 3-4 letters typed match in-memory triggers in O(1) time
+                // Only awaken Privacy Vault from what the user actually typed (typedWord / textBeforeCursor),
+                // never from dictionary auto-corrections, fuzzy completions, or next-word predictions.
                 boolean isAwakened = false;
                 if (typedWord != null && typedWord.length() >= 3 && vaultDao.hasTriggerMatch(typedWord)) {
                     isAwakened = true;
                 }
 
-                // Also check prediction engine completions for 3-4 letter trigger awakening
-                if (!isAwakened && suggestedWords != null) {
-                    final int maxCheck = Math.min(suggestedWords.size(), 3);
-                    for (int i = 0; i < maxCheck; i++) {
-                        final String word = suggestedWords.getWord(i);
-                        if (word != null && word.length() >= 3 && vaultDao.hasTriggerMatch(word)) {
-                            isAwakened = true;
-                            break;
-                        }
-                    }
-                }
-
-                // Also check trailing text before cursor (for space-separated shortcuts or direct phrase prefixes)
+                // Also check trailing text before cursor (for space-separated shortcuts or direct start-of-phrase prefixes)
                 if (!isAwakened) {
                     if (textBefore == null) {
                         textBefore = mInputLogic.mConnection.getTextBeforeCursor(40, 0);
@@ -1752,24 +1749,16 @@ public class LatinIME extends InputMethodService implements
                         textBefore = mInputLogic.mConnection.getTextBeforeCursor(40, 0);
                     }
                     privacyMatch = vaultDao.findMatchForTextBeforeCursor(textBefore);
+                    if (privacyMatch != null) {
+                        matchSource = "textBefore";
+                    }
 
-                    // Cross-check: If suggestedWords contains a suggestion that matches Privacy Vault,
-                    // or if typedWord matches a vault entry, Privacy Vault strictly takes precedence over Personal Dictionary
+                    // Cross-check typedWord strictly against shortcut or start-of-phrase
                     if (privacyMatch == null && typedWord != null) {
                         final VaultEntry matchingEntry = vaultDao.findMatchingEntryForWord(typedWord);
                         if (matchingEntry != null) {
                             privacyMatch = new kotlin.Pair<>(matchingEntry, typedWord.length());
-                        }
-                    }
-                    if (privacyMatch == null && suggestedWords != null) {
-                        for (int i = 0; i < suggestedWords.size(); i++) {
-                            final String word = suggestedWords.getWord(i);
-                            final VaultEntry matchingEntry = vaultDao.findMatchingEntryForWord(word);
-                            if (matchingEntry != null) {
-                                final int replaceLen = typedWord != null ? typedWord.length() : word.length();
-                                privacyMatch = new kotlin.Pair<>(matchingEntry, replaceLen);
-                                break;
-                            }
+                            matchSource = "typedWord";
                         }
                     }
                 }
@@ -1787,6 +1776,10 @@ public class LatinIME extends InputMethodService implements
                 final View privacyPillView = createPrivacyVaultPillView(privacyMatch.getFirst(), privacyMatch.getSecond());
 
                 if (isSelfContained && !securityMatches.isEmpty() && privacyPillView != null) {
+                    LogCatcher.i("PrivacyVault", "Privacy vault pill shown (setSuggestedWords): source="
+                            + matchSource + ", replaceLen=" + privacyMatch.getSecond()
+                            + ", entryId=" + privacyMatch.getFirst().getId()
+                            + ", style=" + (suggestedWords != null ? suggestedWords.mInputStyle : -1));
                     final View securityPillView = SecurityVaultContextSniffer.INSTANCE.createSuggestionPillView(
                         this,
                         editorInfo,
@@ -1819,6 +1812,10 @@ public class LatinIME extends InputMethodService implements
                     mSuggestionStripView.setToolbarVisibility(false);
                     return;
                 } else if (privacyPillView != null) {
+                    LogCatcher.i("PrivacyVault", "Privacy vault pill shown (setSuggestedWords): source="
+                            + matchSource + ", replaceLen=" + privacyMatch.getSecond()
+                            + ", entryId=" + privacyMatch.getFirst().getId()
+                            + ", style=" + (suggestedWords != null ? suggestedWords.mInputStyle : -1));
                     mSuggestionStripView.setExternalSuggestionView(privacyPillView, false);
                     mSuggestionStripView.setToolbarVisibility(false);
                     return;
@@ -2018,17 +2015,22 @@ public class LatinIME extends InputMethodService implements
         // Privacy Vault shortcuts/phrases trigger across all text fields (lightweight 3-4 letter checker)
         final VaultDao vaultDao = VaultDao.Companion.getInstance(this);
         kotlin.Pair<VaultEntry, Integer> privacyMatch = null;
+        String matchSource = null;
         if (!vaultDao.isSuspended() && vaultDao.getCount() > 0) {
             String typedWord = mInputLogic.getTypedWord();
             final CharSequence textBefore = mInputLogic.mConnection.getTextBeforeCursor(40, 0);
             if (!isSuppressedAfterVaultCommit(textBefore, typedWord)) {
                 if (textBefore != null && textBefore.length() >= 3 && vaultDao.hasTriggerMatch(textBefore)) {
                     privacyMatch = vaultDao.findMatchForTextBeforeCursor(textBefore);
+                    if (privacyMatch != null) {
+                        matchSource = "textBefore";
+                    }
                 }
                 if (privacyMatch == null && typedWord != null && typedWord.length() >= 3 && vaultDao.hasTriggerMatch(typedWord)) {
                     final VaultEntry matchingEntry = vaultDao.findMatchingEntryForWord(typedWord);
                     if (matchingEntry != null) {
                         privacyMatch = new kotlin.Pair<>(matchingEntry, typedWord.length());
+                        matchSource = "typedWord";
                     }
                 }
             }
@@ -2058,6 +2060,9 @@ public class LatinIME extends InputMethodService implements
         }
 
         if (securityPillView != null && privacyPillView != null && isSelfContained) {
+            LogCatcher.i("PrivacyVault", "Privacy vault pill shown (tryShowVaultSuggestion): source="
+                    + matchSource + ", replaceLen=" + privacyMatch.getSecond()
+                    + ", entryId=" + privacyMatch.getFirst().getId());
             final LinearLayout container = new LinearLayout(this);
             container.setOrientation(LinearLayout.HORIZONTAL);
             container.setGravity(Gravity.CENTER_VERTICAL);
@@ -2084,6 +2089,9 @@ public class LatinIME extends InputMethodService implements
             mSuggestionStripView.setToolbarVisibility(false);
             return true;
         } else if (privacyPillView != null) {
+            LogCatcher.i("PrivacyVault", "Privacy vault pill shown (tryShowVaultSuggestion): source="
+                    + matchSource + ", replaceLen=" + privacyMatch.getSecond()
+                    + ", entryId=" + privacyMatch.getFirst().getId());
             mSuggestionStripView.setExternalSuggestionView(privacyPillView, false);
             mSuggestionStripView.setToolbarVisibility(false);
             return true;

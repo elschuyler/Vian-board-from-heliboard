@@ -15,6 +15,7 @@ object VoiceIpcProtocol {
     const val CMD_STOP_RECORDING = 6
     const val CMD_SET_GAIN = 7
     const val CMD_FORCE_RELEASE = 8
+    const val CMD_TRIM_MEMORY = 9
 
     // Service -> Client Events
     const val EVENT_STATE_CHANGED = 101

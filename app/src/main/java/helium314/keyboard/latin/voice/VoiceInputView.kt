@@ -65,8 +65,10 @@ class VoiceInputView @JvmOverloads constructor(
 
     private var pauseReasonBanner: String? = null
     private var pendingCommitText: String? = null
+    private var lastPreviewText: String? = null
     private var hasLiveSpeechInUtterance: Boolean = false
     private var suppressFlushOnStop: Boolean = false
+    private var fallbackCommittedForUtterance: Boolean = false
     private var deferredKeyAction: (() -> Unit)? = null
     private var deferredFlushListener: KeyboardActionListener? = null
     private val commitHandler = Handler(Looper.getMainLooper())
@@ -76,11 +78,15 @@ class VoiceInputView @JvmOverloads constructor(
             LogCatcher.i(TAG, "Auto-committing voice transcription: length=${textToCommit.length}")
             keyboardActionListener?.onTextInput(textToCommit)
             pendingCommitText = null
+            lastPreviewText = null
             updatePreviewStripText("")
         }
     }
     private val deferredKeyFailSafeRunnable = Runnable { runDeferredKeyNow() }
-    private val flushDisconnectRunnable = Runnable { completeFlushDisconnect() }
+    private val flushDisconnectRunnable = Runnable {
+        commitUnfinalizedPreviewFallback(deferredFlushListener, "flush_timeout")
+        completeFlushDisconnect()
+    }
 
     private var keyBackgroundId: Int = 0
     private var navBarBottomInset: Int = 0
@@ -149,6 +155,7 @@ class VoiceInputView @JvmOverloads constructor(
                     VoiceIpcProtocol.ServiceState.RECORDING -> {
                         pauseReasonBanner = null
                         isVoicePaused = false
+                        fallbackCommittedForUtterance = false
                         updateMicButtonState()
                         pulseView.pulseState = VoicePulseView.PulseState.LISTENING
                         val currentText = streamingText.text?.toString().orEmpty()
@@ -208,6 +215,7 @@ class VoiceInputView @JvmOverloads constructor(
             commitHandler.post {
                 if (isSpeaking && isVoiceActive && !isVoicePaused) {
                     hasLiveSpeechInUtterance = true
+                    fallbackCommittedForUtterance = false
                 }
             }
         }
@@ -215,6 +223,8 @@ class VoiceInputView @JvmOverloads constructor(
         override fun onError(message: String) {
             commitHandler.post {
                 LogCatcher.w(TAG, "Voice input engine paused/error: $message")
+                val targetListener = deferredFlushListener ?: keyboardActionListener
+                commitUnfinalizedPreviewFallback(targetListener, "engine_error")
                 pauseReasonBanner = message
                 isVoicePaused = true
                 hasLiveSpeechInUtterance = false
@@ -233,6 +243,8 @@ class VoiceInputView @JvmOverloads constructor(
                 if (!isVoiceActive) return@post
                 if (text.isNotBlank() && !isVoicePaused) {
                     hasLiveSpeechInUtterance = true
+                    fallbackCommittedForUtterance = false
+                    lastPreviewText = text
                 }
                 // Never clobber any pending finalized text when a live preview update arrives
                 if (pendingCommitText != null) {
@@ -246,13 +258,19 @@ class VoiceInputView @JvmOverloads constructor(
         override fun onFinalTranscription(text: String) {
             commitHandler.post {
                 hasLiveSpeechInUtterance = false
+                lastPreviewText = null
+                if (fallbackCommittedForUtterance) {
+                    fallbackCommittedForUtterance = false
+                    LogCatcher.i(TAG, "Skipping late final transcription; preview fallback already committed")
+                    runDeferredKeyNow()
+                    return@post
+                }
                 val flushListener = deferredFlushListener
                 if (flushListener != null && !isVoiceActive) {
                     if (text.isNotEmpty()) {
                         LogCatcher.i(TAG, "Committing flushed voice transcription on close: length=${text.length}")
                         flushListener.onTextInput(text)
                     }
-                    completeFlushDisconnect()
                     return@post
                 }
                 if (text.isNotEmpty() && isVoiceActive) {
@@ -268,6 +286,8 @@ class VoiceInputView @JvmOverloads constructor(
         override fun onFinalizationComplete() {
             commitHandler.post {
                 hasLiveSpeechInUtterance = false
+                fallbackCommittedForUtterance = false
+                lastPreviewText = null
                 runDeferredKeyNow()
                 if (deferredFlushListener != null) {
                     completeFlushDisconnect()
@@ -355,13 +375,22 @@ class VoiceInputView @JvmOverloads constructor(
     }
 
     fun startVoiceInput(editorInfo: EditorInfo?, actionListener: KeyboardActionListener) {
+        if (isVoiceActive && visibility == VISIBLE && !isVoicePaused &&
+            voiceConnection?.isConnectedOrConnecting() == true
+        ) {
+            this.keyboardActionListener = actionListener
+            setupBottomRowKeyboard(editorInfo, actionListener)
+            return
+        }
         if (deferredFlushListener != null) {
             completeFlushDisconnect()
         }
         commitHandler.removeCallbacks(deferredKeyFailSafeRunnable)
         deferredKeyAction = null
         suppressFlushOnStop = false
+        fallbackCommittedForUtterance = false
         hasLiveSpeechInUtterance = false
+        lastPreviewText = null
         pauseReasonBanner = null
         this.keyboardActionListener = actionListener
         val colors = Settings.getValues().mColors
@@ -466,6 +495,7 @@ class VoiceInputView @JvmOverloads constructor(
     private fun commitTextImmediately(text: String) {
         commitHandler.removeCallbacks(commitRunnable)
         pendingCommitText = null
+        lastPreviewText = null
         if (text.isNotEmpty() && isVoiceActive) {
             LogCatcher.i(TAG, "Committing voice transcription immediately: length=${text.length}")
             keyboardActionListener?.onTextInput(text)
@@ -473,10 +503,27 @@ class VoiceInputView @JvmOverloads constructor(
         }
     }
 
+    private fun commitUnfinalizedPreviewFallback(listener: KeyboardActionListener?, source: String) {
+        if (suppressFlushOnStop || listener == null || fallbackCommittedForUtterance) {
+            lastPreviewText = null
+            return
+        }
+        val fallback = lastPreviewText?.trim()?.takeIf { it.isNotEmpty() }
+        lastPreviewText = null
+        if (fallback != null) {
+            fallbackCommittedForUtterance = true
+            LogCatcher.i(TAG, "Committing unfinalized preview fallback ($source): length=${fallback.length}")
+            listener.onTextInput(fallback)
+            updatePreviewStripText("")
+        }
+    }
+
     fun clearPreview() {
         LogCatcher.i(TAG, "Voice preview cleared by user")
         suppressFlushOnStop = true
+        fallbackCommittedForUtterance = false
         hasLiveSpeechInUtterance = false
+        lastPreviewText = null
         commitHandler.removeCallbacks(deferredKeyFailSafeRunnable)
         deferredKeyAction = null
         commitHandler.removeCallbacks(commitRunnable)
@@ -490,6 +537,7 @@ class VoiceInputView @JvmOverloads constructor(
         val textToCommit = pendingCommitText
         pendingCommitText = null
         if (!textToCommit.isNullOrEmpty() && isVoiceActive) {
+            lastPreviewText = null
             LogCatcher.i(TAG, "Committing pending voice transcription immediately: length=${textToCommit.length}")
             keyboardActionListener?.onTextInput(textToCommit)
             updatePreviewStripText("")
@@ -608,7 +656,7 @@ class VoiceInputView @JvmOverloads constructor(
         runDeferredKeyNow()
         deferredKeyAction = action
         commitHandler.removeCallbacks(deferredKeyFailSafeRunnable)
-        commitHandler.postDelayed(deferredKeyFailSafeRunnable, 1200L)
+        commitHandler.postDelayed(deferredKeyFailSafeRunnable, 4000L)
         pauseVoiceInput()
     }
 
@@ -622,13 +670,27 @@ class VoiceInputView @JvmOverloads constructor(
     private fun completeFlushDisconnect() {
         commitHandler.removeCallbacks(flushDisconnectRunnable)
         deferredFlushListener = null
+        lastPreviewText = null
+        fallbackCommittedForUtterance = false
         voiceConnection?.stopAndDisconnect()
         voiceConnection = null
     }
 
+    fun trimBackendOnMemoryPressure() {
+        commitPendingImmediately()
+        if (!isVoiceActive) return
+        isVoicePaused = true
+        hasLiveSpeechInUtterance = false
+        pauseReasonBanner = "Low memory freed"
+        pulseView.pulseState = VoicePulseView.PulseState.PAUSED
+        streamingText.text = "Paused: Low memory freed (tap to retry)"
+        updateMicButtonState()
+        LogCatcher.i(TAG, "Trimming :voice backend while keeping Voice modal open")
+        voiceConnection?.trimBackend()
+    }
+
     fun pauseVoiceInput() {
         commitPendingImmediately()
-        updatePreviewStripText("")
         if (!isVoiceActive || isVoicePaused) return
         isVoicePaused = true
         pulseView.pulseState = VoicePulseView.PulseState.PAUSED
@@ -644,6 +706,7 @@ class VoiceInputView @JvmOverloads constructor(
         if (!isVoiceActive || !isVoicePaused) return
         pauseReasonBanner = null
         isVoicePaused = false
+        fallbackCommittedForUtterance = false
         pulseView.pulseState = VoicePulseView.PulseState.LISTENING
         streamingText.setText(R.string.voice_status_listening)
         updateMicButtonState()
@@ -668,14 +731,21 @@ class VoiceInputView @JvmOverloads constructor(
 
     fun isVoiceActive(): Boolean = isVoiceActive
 
+    fun hasPendingFlush(): Boolean = deferredFlushListener != null
+
     @JvmOverloads
     fun stopVoiceInput(reason: String = "unspecified") {
+        if (!isVoiceActive && deferredFlushListener != null) {
+            visibility = GONE
+            return
+        }
         if (!isVoiceActive && visibility == GONE && voiceConnection == null && deferredFlushListener == null) return
         val wasActive = isVoiceActive || visibility != GONE || voiceConnection != null
         runDeferredKeyNow()
         commitPendingImmediately()
         val shouldFlush = isVoiceActive && !isVoicePaused && !suppressFlushOnStop &&
-            hasLiveSpeechInUtterance && voiceConnection?.isConnected() == true
+            (hasLiveSpeechInUtterance || !lastPreviewText.isNullOrBlank()) &&
+            voiceConnection?.isConnected() == true
         val retainedListener = if (shouldFlush) keyboardActionListener else null
 
         pauseReasonBanner = null
@@ -683,6 +753,9 @@ class VoiceInputView @JvmOverloads constructor(
         isVoicePaused = false
         hasLiveSpeechInUtterance = false
         suppressFlushOnStop = false
+        if (!shouldFlush) {
+            lastPreviewText = null
+        }
         updatePreviewStripText("")
         previewStrip = null
         previewText = null
@@ -693,7 +766,7 @@ class VoiceInputView @JvmOverloads constructor(
         if (shouldFlush && retainedListener != null) {
             deferredFlushListener = retainedListener
             commitHandler.removeCallbacks(flushDisconnectRunnable)
-            commitHandler.postDelayed(flushDisconnectRunnable, 1500L)
+            commitHandler.postDelayed(flushDisconnectRunnable, 8000L)
             voiceConnection?.requestFinalStop()
         } else {
             completeFlushDisconnect()

@@ -9,9 +9,16 @@ import helium314.keyboard.keyboard.KeyboardSwitcher
 import helium314.keyboard.latin.CapsMode
 import helium314.keyboard.latin.LatinIME
 import helium314.keyboard.latin.R
+import helium314.keyboard.latin.SuggestedWords
+import helium314.keyboard.latin.SuggestedWords.SuggestedWordInfo
 import helium314.keyboard.latin.WordComposer
+import helium314.keyboard.latin.database.VaultDao
+import helium314.keyboard.latin.database.VaultEntry
+import helium314.keyboard.latin.dictionary.Dictionary
 import helium314.keyboard.latin.inputlogic.InputLogic
 import helium314.keyboard.latin.settings.Settings
+import helium314.keyboard.latin.suggestions.SuggestionStripView
+import helium314.keyboard.latin.utils.LogCatcher
 import helium314.keyboard.latin.utils.prefs
 import helium314.keyboard.security.VaultSessionManager
 import org.junit.runner.RunWith
@@ -22,6 +29,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -257,5 +265,295 @@ class PrivacyVaultPillTest {
         assertTrue(unlockedSecurity)
         assertTrue(VaultSessionManager.isSecuritySessionValid())
         assertFalse(VaultSessionManager.isPrivacySessionValid())
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun seedVaultCacheForTest(dao: VaultDao, entries: List<VaultEntry>) {
+        val loadedField = VaultDao::class.java.getDeclaredField("isCacheLoaded").apply { isAccessible = true }
+        val cacheField = VaultDao::class.java.getDeclaredField("cache").apply { isAccessible = true }
+        val rebuildMethod = VaultDao::class.java.getDeclaredMethod("rebuildTriggersLocked", List::class.java)
+            .apply { isAccessible = true }
+        synchronized(dao) {
+            loadedField.setBoolean(dao, true)
+            val cache = cacheField.get(dao) as MutableList<VaultEntry>
+            cache.clear()
+            cache.addAll(entries)
+            rebuildMethod.invoke(dao, cache)
+        }
+    }
+
+    @Test
+    fun vaultDao_last3AndLast4ShortcutMatching_requiresWordBoundary() {
+        val ime = Robolectric.setupService(LatinIME::class.java)
+        val dao = VaultDao.getInstance(ime)
+        try {
+            // "the " ends with "he ", which is mid-word ("t|he ") and must NOT trigger 3-char "he "
+            seedVaultCacheForTest(
+                dao,
+                listOf(VaultEntry(id = 101L, shortcut = "he ", phrase = "helium secret phrase"))
+            )
+            assertFalse(dao.hasTriggerMatch("the "))
+            assertNull(dao.findMatchForTextBeforeCursor("the "))
+            assertNull(dao.findMatchForTextBeforeCursor("bathe "))
+
+            // At real word boundary, "he " matches with replaceLength = 3
+            assertTrue(dao.hasTriggerMatch("he "))
+            assertEquals(101L, dao.findMatchForTextBeforeCursor("he ")?.first?.id)
+            assertEquals(3, dao.findMatchForTextBeforeCursor("he ")?.second)
+            assertEquals(101L, dao.findMatchForTextBeforeCursor("hi he ")?.first?.id)
+
+            // 4-char shortcut "the " must not match inside "bathe ", only at boundary
+            seedVaultCacheForTest(
+                dao,
+                listOf(VaultEntry(id = 102L, shortcut = "the ", phrase = "explicit four char shortcut"))
+            )
+            assertFalse(dao.hasTriggerMatch("bathe "))
+            assertNull(dao.findMatchForTextBeforeCursor("bathe "))
+            assertTrue(dao.hasTriggerMatch("the "))
+            assertEquals(102L, dao.findMatchForTextBeforeCursor("the ")?.first?.id)
+            assertEquals(4, dao.findMatchForTextBeforeCursor("hi the ")?.second)
+        } finally {
+            dao.clear()
+        }
+    }
+
+    @Test
+    @Config(
+        sdk = [36],
+        shadows = [ShadowLocaleManagerCompat::class, ShadowInputMethodManager2::class, ShadowInputMethodService::class]
+    )
+    fun setSuggestions_ignoresNextWordPredictions_preservesActiveTypingAndLogsZeroPii() {
+        ShadowInputMethodService.reset()
+        val ime = Robolectric.setupService(LatinIME::class.java)
+        val editorInfo = EditorInfo().apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
+        }
+        ime.onStartInput(editorInfo, false)
+        val inputView = ime.onCreateInputView()
+        ime.setInputView(inputView)
+        val switcher = KeyboardSwitcher.getInstance()
+        switcher.loadKeyboard(editorInfo, Settings.getValues(), 0, null, null)
+
+        LogCatcher.init(ime)
+        LogCatcher.setEnabled(true)
+        LogCatcher.clearLogs()
+
+        val dao = VaultDao.getInstance(ime)
+        val externalVisibleField = SuggestionStripView::class.java.getDeclaredField("isExternalSuggestionVisible")
+            .apply { isAccessible = true }
+        val stripView = inputView.findViewById<SuggestionStripView>(R.id.suggestion_strip_view)
+
+        try {
+            val secretPhrase = "house 42 maple street"
+            seedVaultCacheForTest(
+                dao,
+                listOf(VaultEntry(id = 201L, shortcut = "", phrase = secretPhrase))
+            )
+
+            // 1. User typed "the " -> dictionary emits INPUT_STYLE_PREDICTION with bigram guess "house"
+            ShadowInputMethodService.text = "the "
+            ShadowInputMethodService.selectionStart = 4
+            ShadowInputMethodService.selectionEnd = 4
+
+            val predictedHouse = SuggestedWordInfo(
+                "house",
+                "",
+                100,
+                SuggestedWordInfo.KIND_PREDICTION,
+                Dictionary.PhonyDictionary(Dictionary.TYPE_USER_HISTORY),
+                SuggestedWordInfo.NOT_AN_INDEX,
+                SuggestedWordInfo.NOT_A_CONFIDENCE
+            )
+            val predictionSuggestions = SuggestedWords(
+                arrayListOf(predictedHouse),
+                null,
+                null,
+                false,
+                false,
+                false,
+                SuggestedWords.INPUT_STYLE_PREDICTION,
+                SuggestedWords.NOT_A_SEQUENCE_NUMBER
+            )
+            ime.setSuggestions(predictionSuggestions)
+
+            assertFalse(
+                externalVisibleField.getBoolean(stripView),
+                "Next-word prediction 'house' after 'the ' must NOT awaken Privacy Vault pill"
+            )
+            assertFalse(
+                LogCatcher.getLogs().any { it.tag == "PrivacyVault" && it.message.contains("Privacy vault pill shown") },
+                "No PrivacyVault pill display log should be emitted for ignored prediction"
+            )
+
+            // 2. Active typing "hous" -> INPUT_STYLE_TYPING MUST still show the Privacy Vault pill
+            ShadowInputMethodService.text = "the hous"
+            ShadowInputMethodService.selectionStart = 8
+            ShadowInputMethodService.selectionEnd = 8
+            val typedHous = SuggestedWordInfo(
+                "hous",
+                "",
+                0,
+                SuggestedWordInfo.KIND_TYPED,
+                Dictionary.DICTIONARY_USER_TYPED,
+                SuggestedWordInfo.NOT_AN_INDEX,
+                SuggestedWordInfo.NOT_A_CONFIDENCE
+            )
+            val completionHouse = SuggestedWordInfo(
+                "house",
+                "",
+                100,
+                SuggestedWordInfo.KIND_CORRECTION,
+                Dictionary.PhonyDictionary(Dictionary.TYPE_MAIN),
+                SuggestedWordInfo.NOT_AN_INDEX,
+                SuggestedWordInfo.NOT_A_CONFIDENCE
+            )
+            val typingSuggestions = SuggestedWords(
+                arrayListOf(typedHous, completionHouse),
+                null,
+                typedHous,
+                false,
+                false,
+                false,
+                SuggestedWords.INPUT_STYLE_TYPING,
+                SuggestedWords.NOT_A_SEQUENCE_NUMBER
+            )
+            ime.setSuggestions(typingSuggestions)
+
+            assertTrue(
+                externalVisibleField.getBoolean(stripView),
+                "Active typing 'hous' must preserve Privacy Vault pill display"
+            )
+            val pillLog = LogCatcher.getLogs().firstOrNull {
+                it.tag == "PrivacyVault" && it.message.contains("Privacy vault pill shown")
+            }
+            assertNotNull(pillLog, "Expected zero-PII PrivacyVault pill breadcrumb in LogCatcher")
+            assertTrue(pillLog.message.contains("entryId=201"))
+            assertFalse(pillLog.message.contains(secretPhrase), "LogCatcher entry must never contain vault phrase PII")
+            assertFalse(pillLog.message.contains("hous"), "LogCatcher entry must never contain typed prefix PII")
+        } finally {
+            dao.clear()
+        }
+    }
+
+    @Test
+    fun vaultDao_option1Bii_triggersOnlyOnShortcutOrStartOfPhrase_countsSpacesAndRejectsMiddleWords() {
+        val ime = Robolectric.setupService(LatinIME::class.java)
+        val dao = VaultDao.getInstance(ime)
+        try {
+            seedVaultCacheForTest(
+                dao,
+                listOf(
+                    VaultEntry(id = 301L, shortcut = "hom", phrase = "42 maple street"),
+                    VaultEntry(id = 302L, shortcut = "", phrase = "there is a key")
+                )
+            )
+
+            // Middle words in "42 maple street" must NEVER trigger
+            assertFalse(dao.hasTriggerMatch("map"))
+            assertFalse(dao.hasTriggerMatch("maple"))
+            assertFalse(dao.hasTriggerMatch("str"))
+            assertFalse(dao.hasTriggerMatch("street"))
+            assertNull(dao.findMatchForTextBeforeCursor("maple"))
+            assertNull(dao.findMatchForTextBeforeCursor("my maple"))
+            assertNull(dao.findMatchForTextBeforeCursor("street"))
+            assertNull(dao.findMatchingEntryForWord("maple"))
+            assertNull(dao.findMatchingEntryForWord("street"))
+
+            // Start-of-phrase counts spaces as characters and continues past char 4 while matching
+            assertTrue(dao.hasTriggerMatch("42 m"))
+            val match4 = dao.findMatchForTextBeforeCursor("42 m")
+            assertEquals(301L, match4?.first?.id)
+            assertEquals(4, match4?.second)
+
+            assertTrue(dao.hasTriggerMatch("hi 42 ma"))
+            val match6 = dao.findMatchForTextBeforeCursor("hi 42 ma")
+            assertEquals(301L, match6?.first?.id)
+            assertEquals(5, match6?.second)
+
+            // Diverging past char 4 immediately clears the match
+            assertNull(dao.findMatchForTextBeforeCursor("hi 42 mz"))
+            assertNull(dao.findMatchForTextBeforeCursor("hi 42 maple avenue"))
+
+            // Trailing space after "the" must NOT be trimmed to match "there is a key"
+            assertNull(dao.findMatchForTextBeforeCursor("the "))
+            assertNull(dao.findMatchingEntryForWord("the "))
+
+            // Shortcut "hom" matches on exact/prefix, disappears if trailing space doesn't match shortcut
+            assertEquals(301L, dao.findMatchForTextBeforeCursor("hom")?.first?.id)
+            assertEquals(3, dao.findMatchForTextBeforeCursor("hom")?.second)
+            assertNull(dao.findMatchForTextBeforeCursor("hom "))
+        } finally {
+            dao.clear()
+        }
+    }
+
+    @Test
+    @Config(
+        sdk = [36],
+        shadows = [ShadowLocaleManagerCompat::class, ShadowInputMethodManager2::class, ShadowInputMethodService::class]
+    )
+    fun setSuggestions_ignoresDictionaryCorrectionsNotTypedByUser() {
+        ShadowInputMethodService.reset()
+        val ime = Robolectric.setupService(LatinIME::class.java)
+        val editorInfo = EditorInfo().apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
+        }
+        ime.onStartInput(editorInfo, false)
+        val inputView = ime.onCreateInputView()
+        ime.setInputView(inputView)
+        KeyboardSwitcher.getInstance().loadKeyboard(editorInfo, Settings.getValues(), 0, null, null)
+
+        val dao = VaultDao.getInstance(ime)
+        val externalVisibleField = SuggestionStripView::class.java.getDeclaredField("isExternalSuggestionVisible")
+            .apply { isAccessible = true }
+        val stripView = inputView.findViewById<SuggestionStripView>(R.id.suggestion_strip_view)
+
+        try {
+            seedVaultCacheForTest(
+                dao,
+                listOf(VaultEntry(id = 304L, shortcut = "", phrase = "house 42 maple street"))
+            )
+
+            // User typed typo "houx" and dictionary suggests "house" -> must NOT show Privacy Vault pill
+            ShadowInputMethodService.text = "houx"
+            ShadowInputMethodService.selectionStart = 4
+            ShadowInputMethodService.selectionEnd = 4
+            val typedHoux = SuggestedWordInfo(
+                "houx",
+                "",
+                0,
+                SuggestedWordInfo.KIND_TYPED,
+                Dictionary.DICTIONARY_USER_TYPED,
+                SuggestedWordInfo.NOT_AN_INDEX,
+                SuggestedWordInfo.NOT_A_CONFIDENCE
+            )
+            val correctionHouse = SuggestedWordInfo(
+                "house",
+                "",
+                100,
+                SuggestedWordInfo.KIND_CORRECTION,
+                Dictionary.PhonyDictionary(Dictionary.TYPE_MAIN),
+                SuggestedWordInfo.NOT_AN_INDEX,
+                SuggestedWordInfo.NOT_A_CONFIDENCE
+            )
+            val typoSuggestions = SuggestedWords(
+                arrayListOf(typedHoux, correctionHouse),
+                null,
+                typedHoux,
+                false,
+                true,
+                false,
+                SuggestedWords.INPUT_STYLE_TYPING,
+                SuggestedWords.NOT_A_SEQUENCE_NUMBER
+            )
+            ime.setSuggestions(typoSuggestions)
+
+            assertFalse(
+                externalVisibleField.getBoolean(stripView),
+                "Dictionary correction 'house' for typo 'houx' must NOT show Privacy Vault pill"
+            )
+        } finally {
+            dao.clear()
+        }
     }
 }

@@ -77,6 +77,7 @@ class VaultDao private constructor(private val db: Database) {
     private fun rebuildTriggersLocked(entries: List<VaultEntry>) {
         triggerIndex.clear()
         for (entry in entries) {
+            if (entry.phrase.isBlank() || isCorruptedOrGibberish(entry.phrase)) continue
             val sc = entry.shortcut.trim().lowercase()
             if (sc.length in 3..4) {
                 triggerIndex.add(sc)
@@ -92,6 +93,7 @@ class VaultDao private constructor(private val db: Database) {
                 triggerIndex.add(rawSc.substring(0, 3))
                 triggerIndex.add(rawSc.substring(0, 4))
             }
+            // Start-of-phrase only (spaces counted as characters); never index middle words
             val p = entry.phrase.trim().lowercase()
             if (p.length in 3..4) {
                 triggerIndex.add(p)
@@ -99,21 +101,12 @@ class VaultDao private constructor(private val db: Database) {
                 triggerIndex.add(p.substring(0, 3))
                 triggerIndex.add(p.substring(0, 4))
             }
-            val words = p.split(Regex("[\\s._@,-]+"))
-            for (w in words) {
-                if (w.length in 3..4) {
-                    triggerIndex.add(w)
-                } else if (w.length > 4) {
-                    triggerIndex.add(w.substring(0, 3))
-                    triggerIndex.add(w.substring(0, 4))
-                }
-            }
         }
     }
 
     /**
-     * Ultra-lightweight check: Returns true if the candidate token (3-4 letters)
-     * triggers an awakening of Privacy Vault entries. O(1) complexity, 0ms latency.
+     * Ultra-lightweight check: Returns true if any word-boundary start in the trailing window
+     * (3-4 letters, spaces included) matches a shortcut or start-of-phrase trigger. O(1) complexity.
      */
     fun hasTriggerMatch(candidate: CharSequence?): Boolean {
         if (!isCacheLoaded) {
@@ -126,36 +119,17 @@ class VaultDao private constructor(private val db: Database) {
             val len = str.length
             if (len < 3) return@synchronized false
 
-        // Direct token match (3 or 4 chars)
-        if (len in 3..4) {
-            if (triggerIndex.contains(str)) return true
-            val trimmed = str.trim()
-            if (trimmed.length in 3..4 && triggerIndex.contains(trimmed)) return true
-        }
+            val minStart = maxOf(0, len - 40)
+            for (start in minStart..(len - 3)) {
+                val atBoundary = (start == 0) || Character.isWhitespace(str[start - 1]) || isDelimiter(str[start - 1])
+                if (!atBoundary) continue
+                if (triggerIndex.contains(str.substring(start, start + 3))) return@synchronized true
+                if (len - start >= 4 && triggerIndex.contains(str.substring(start, start + 4))) {
+                    return@synchronized true
+                }
+            }
 
-        // Check first 3 and 4 characters (prefix)
-        if (triggerIndex.contains(str.substring(0, 3))) return true
-        if (len >= 4 && triggerIndex.contains(str.substring(0, 4))) return true
-
-        // Check trailing 3 and 4 characters (suffix before cursor)
-        if (triggerIndex.contains(str.substring(len - 3))) return true
-        if (len >= 4 && triggerIndex.contains(str.substring(len - 4))) return true
-
-        // Check trailing word token (e.g. after space or delimiter)
-        var start = len
-        while (start > 0 && !Character.isWhitespace(str[start - 1]) && !isDelimiter(str[start - 1])) {
-            start--
-        }
-        val tokenLen = len - start
-        if (tokenLen in 3..4) {
-            val token = str.substring(start)
-            if (triggerIndex.contains(token)) return true
-        } else if (tokenLen > 4) {
-            if (triggerIndex.contains(str.substring(start, start + 3))) return true
-            if (triggerIndex.contains(str.substring(start, start + 4))) return true
-        }
-
-        return@synchronized false
+            return@synchronized false
         }
     }
 
@@ -336,9 +310,11 @@ class VaultDao private constructor(private val db: Database) {
 
     /**
      * Finds a matching VaultEntry based on the text immediately before the cursor.
-     * Evaluates strictly after at least 3-4 characters (spaces included):
-     * 1. Shortcut match: Checks trailing 3-4 letter window or token (min 3 letters, spaces included if part of shortcut).
-     * 2. Phrase match: Checks trailing text ending at cursor from 3 up to 40 characters (spaces included).
+     * Evaluates strictly at word boundaries after at least 3 characters (spaces counted verbatim):
+     * 1. Exact shortcut match
+     * 2. Shortcut prefix match (1B-ii)
+     * 3. Exact phrase match
+     * 4. Start-of-phrase prefix match (1B-ii, stays matched only while characters continue matching start of phrase)
      *
      * Returns a Pair(VaultEntry, replaceLength) indicating which entry matched and how many
      * characters before cursor should be deleted and replaced upon user authorization.
@@ -354,97 +330,55 @@ class VaultDao private constructor(private val db: Database) {
             val textLen = text.length
             if (textLen < 3) return@synchronized null
 
-        // 1. Direct 3 or 4-character window match (letters and spaces included)
-        // If the last 3 or 4 characters match an exact shortcut:
-        if (textLen >= 3) {
-            val last3 = text.substring(textLen - 3)
-            for (entry in cache) {
-                if (entry.shortcut.isNotBlank() && entry.shortcut.equals(last3, ignoreCase = true)) {
-                    if (entry.phrase.isNotBlank() && !isCorruptedOrGibberish(entry.phrase)) {
-                        return Pair(entry, 3)
-                    }
-                }
-            }
-        }
-        if (textLen >= 4) {
-            val last4 = text.substring(textLen - 4)
-            for (entry in cache) {
-                if (entry.shortcut.isNotBlank() && entry.shortcut.equals(last4, ignoreCase = true)) {
-                    if (entry.phrase.isNotBlank() && !isCorruptedOrGibberish(entry.phrase)) {
-                        return Pair(entry, 4)
-                    }
-                }
-            }
-        }
+            val minStart = maxOf(0, textLen - 40)
+            for (start in minStart..(textLen - 3)) {
+                val isBoundary = (start == 0) ||
+                        Character.isWhitespace(text[start - 1]) ||
+                        isDelimiter(text[start - 1])
+                if (!isBoundary) continue
+                val candidate = text.substring(start)
 
-        // 2. Trailing word token shortcut match (token of 3 or more chars, or shortcuts with spaces)
-        var tokenStart = textLen
-        while (tokenStart > 0 && !Character.isWhitespace(text[tokenStart - 1]) && !isDelimiter(text[tokenStart - 1])) {
-            tokenStart--
-        }
-        val token = text.substring(tokenStart)
-        if (token.length >= 3) {
-            // Check exact shortcut match
-            for (entry in cache) {
-                if (entry.shortcut.isNotBlank() && entry.shortcut.equals(token, ignoreCase = true)) {
-                    if (entry.phrase.isNotBlank() && !isCorruptedOrGibberish(entry.phrase)) {
-                        return Pair(entry, token.length)
-                    }
-                }
-            }
-            // Check exact phrase match on single word token
-            for (entry in cache) {
-                if (entry.phrase.isNotBlank() && !isCorruptedOrGibberish(entry.phrase)) {
-                    if (entry.phrase.equals(token, ignoreCase = true)) {
-                        return Pair(entry, token.length)
-                    }
-                }
-            }
-        }
-
-        // Check if any shortcut contains spaces (e.g. "sh  ", "pw  ") and matches text before cursor
-        for (entry in cache) {
-            val sc = entry.shortcut
-            if (sc.isNotBlank() && sc.contains(' ')) {
-                val scLen = sc.length
-                if (textLen >= scLen && text.regionMatches(textLen - scLen, sc, 0, scLen, ignoreCase = true)) {
-                    val isBoundary = (textLen == scLen) ||
-                            Character.isWhitespace(text[textLen - scLen - 1]) ||
-                            isDelimiter(text[textLen - scLen - 1])
-                    if (isBoundary && entry.phrase.isNotBlank() && !isCorruptedOrGibberish(entry.phrase)) {
-                        return Pair(entry, scLen)
-                    }
-                }
-            }
-        }
-
-        // 3. Check phrase prefix match (at least 3 characters, spaces included)
-        // Check from longest candidate down to 3 characters
-        val maxCandidateLen = minOf(textLen, 40)
-        for (len in maxCandidateLen downTo 3) {
-            val candidate = text.substring(textLen - len)
-            val isBoundary = (textLen == len) ||
-                    Character.isWhitespace(text[textLen - len - 1]) ||
-                    isDelimiter(text[textLen - len - 1])
-            if (isBoundary) {
+                // 1. Exact shortcut match
                 for (entry in cache) {
-                    if (entry.phrase.isNotBlank() && !isCorruptedOrGibberish(entry.phrase)) {
-                        if (entry.phrase.startsWith(candidate, ignoreCase = true)) {
-                            return Pair(entry, candidate.length)
-                        }
+                    if (entry.phrase.isBlank() || isCorruptedOrGibberish(entry.phrase)) continue
+                    if (entry.shortcut.isNotBlank() && entry.shortcut.equals(candidate, ignoreCase = true)) {
+                        return@synchronized Pair(entry, candidate.length)
+                    }
+                }
+
+                // 2. Shortcut prefix match (spaces counted)
+                for (entry in cache) {
+                    if (entry.phrase.isBlank() || isCorruptedOrGibberish(entry.phrase)) continue
+                    if (entry.shortcut.isNotBlank() && entry.shortcut.startsWith(candidate, ignoreCase = true)) {
+                        return@synchronized Pair(entry, candidate.length)
+                    }
+                }
+
+                // 3. Exact phrase match
+                for (entry in cache) {
+                    if (entry.phrase.isBlank() || isCorruptedOrGibberish(entry.phrase)) continue
+                    if (entry.phrase.equals(candidate, ignoreCase = true)) {
+                        return@synchronized Pair(entry, candidate.length)
+                    }
+                }
+
+                // 4. Start-of-phrase prefix match (never matches middle words)
+                for (entry in cache) {
+                    if (entry.phrase.isBlank() || isCorruptedOrGibberish(entry.phrase)) continue
+                    if (entry.phrase.startsWith(candidate, ignoreCase = true)) {
+                        return@synchronized Pair(entry, candidate.length)
                     }
                 }
             }
-        }
 
-        return@synchronized null
+            return@synchronized null
         }
     }
 
     /**
      * Cross-checks a candidate word or phrase against Privacy Vault entries.
-     * Evaluates candidates of 3 or more characters (spaces included).
-     * Supports exact match and prefix/token match for shortcuts and phrases.
+     * Evaluates candidates of 3 or more characters (spaces included; trailing whitespace preserved).
+     * Matches strictly against shortcut or start of phrase (Option 1B-ii).
      */
     fun findMatchingEntryForWord(word: String?): VaultEntry? {
         if (!isCacheLoaded) {
@@ -453,45 +387,43 @@ class VaultDao private constructor(private val db: Database) {
         }
         return synchronized(this) {
             if (isSuspended || word.isNullOrEmpty() || cache.isEmpty()) return@synchronized null
-            if (word.length < 3) return@synchronized null
-            val trimmed = word.trim()
+            val query = word.trimStart()
+            if (query.length < 3) return@synchronized null
 
-            // 1. Exact shortcut match (highest priority, raw word with spaces OR trimmed)
+            // 1. Exact shortcut match (highest priority, raw word with leading spaces OR left-trimmed)
             for (entry in cache) {
                 if (entry.phrase.isBlank() || isCorruptedOrGibberish(entry.phrase)) continue
                 if (entry.shortcut.isNotBlank() && (entry.shortcut.equals(word, ignoreCase = true) ||
-                        (trimmed.length >= 3 && entry.shortcut.equals(trimmed, ignoreCase = true)))) {
+                        entry.shortcut.equals(query, ignoreCase = true))) {
                     return@synchronized entry
                 }
             }
-            if (trimmed.length < 3) return@synchronized null
 
-        // 2. Shortcut prefix match (typing first 3-4 letters of shortcut)
-        for (entry in cache) {
-            if (entry.phrase.isBlank() || isCorruptedOrGibberish(entry.phrase)) continue
-            if (entry.shortcut.isNotBlank() && entry.shortcut.startsWith(trimmed, ignoreCase = true)) {
-                return entry
+            // 2. Shortcut prefix match (typing first 3+ chars of shortcut)
+            for (entry in cache) {
+                if (entry.phrase.isBlank() || isCorruptedOrGibberish(entry.phrase)) continue
+                if (entry.shortcut.isNotBlank() && entry.shortcut.startsWith(query, ignoreCase = true)) {
+                    return@synchronized entry
+                }
             }
-        }
 
-        // 3. Exact phrase match
-        for (entry in cache) {
-            if (entry.phrase.isBlank() || isCorruptedOrGibberish(entry.phrase)) continue
-            if (entry.phrase.equals(word, ignoreCase = true) || entry.phrase.equals(trimmed, ignoreCase = true)) {
-                return entry
+            // 3. Exact phrase match
+            for (entry in cache) {
+                if (entry.phrase.isBlank() || isCorruptedOrGibberish(entry.phrase)) continue
+                if (entry.phrase.equals(word, ignoreCase = true) || entry.phrase.equals(query, ignoreCase = true)) {
+                    return@synchronized entry
+                }
             }
-        }
 
-        // 4. Phrase prefix or token match
-        for (entry in cache) {
-            if (entry.phrase.isBlank() || isCorruptedOrGibberish(entry.phrase)) continue
-            val p = entry.phrase
-            if (p.startsWith(trimmed, ignoreCase = true) || containsDelimitedTokenStartingWith(p, trimmed)) {
-                return@synchronized entry
+            // 4. Start-of-phrase prefix match only (never middle-word token matching)
+            for (entry in cache) {
+                if (entry.phrase.isBlank() || isCorruptedOrGibberish(entry.phrase)) continue
+                if (entry.phrase.startsWith(query, ignoreCase = true)) {
+                    return@synchronized entry
+                }
             }
-        }
 
-        return@synchronized null
+            return@synchronized null
         }
     }
 

@@ -628,4 +628,290 @@ class WhisperWorkerSplitTest {
         assertNull(bufferField.get(service))
         assertEquals(0, countField.getInt(service))
     }
+
+    @Test
+    fun voiceInputService_trimUnbindsWorkerAndReleasesAudioPipelineViaOnTrimAndClientCmd() {
+        val service = Robolectric.setupService(VoiceInputService::class.java)
+        val unbindCalls = AtomicInteger(0)
+        val spyClient = object : WhisperWorkerClient(
+            service.applicationContext,
+            object : Listener {
+                override fun onPrewarmResult(
+                    requestId: Long, success: Boolean, elapsedMs: Long,
+                    modelName: String?, errorMessage: String?, nativeAvailable: Boolean
+                ) {}
+
+                override fun onTranscribeResult(
+                    requestId: Long, generation: Long, isFinal: Boolean,
+                    rawText: String?, elapsedMs: Long, rtf: Float,
+                    errorMessage: String?, nativeAvailable: Boolean
+                ) {}
+
+                override fun onWorkerDied(reason: String) {}
+            }
+        ) {
+            override fun unbindAndRelease() {
+                unbindCalls.incrementAndGet()
+            }
+        }
+        service.workerClient = spyClient
+
+        val stateField = VoiceInputService::class.java.getDeclaredField("currentState").apply { isAccessible = true }
+        val bufferField = VoiceInputService::class.java.getDeclaredField("audioBuffer").apply { isAccessible = true }
+        val pipelineField = VoiceInputService::class.java.getDeclaredField("audioPipeline").apply { isAccessible = true }
+        val handleClientMsg = VoiceInputService::class.java.getDeclaredMethod(
+            "handleClientMessage",
+            Message::class.java
+        ).apply { isAccessible = true }
+
+        // 1) Client-driven CMD_TRIM_MEMORY during RECORDING must release audio, unbind :voice, and pause cleanly
+        bufferField.set(service, FloatArray(16_000))
+        stateField.set(service, VoiceIpcProtocol.ServiceState.RECORDING)
+        handleClientMsg.invoke(service, Message.obtain(null, VoiceIpcProtocol.CMD_TRIM_MEMORY))
+        ShadowLooper.runUiThreadTasks()
+
+        assertEquals(VoiceIpcProtocol.ServiceState.PAUSED, stateField.get(service))
+        assertNull(bufferField.get(service))
+        assertNull(pipelineField.get(service))
+        assertEquals(1, unbindCalls.get())
+
+        // 2) OS onTrimMemory(RUNNING_CRITICAL) while RECORDING must do the same
+        bufferField.set(service, FloatArray(16_000))
+        stateField.set(service, VoiceIpcProtocol.ServiceState.RECORDING)
+        service.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        ShadowLooper.runUiThreadTasks()
+
+        assertEquals(VoiceIpcProtocol.ServiceState.PAUSED, stateField.get(service))
+        assertNull(bufferField.get(service))
+        assertEquals(2, unbindCalls.get())
+    }
+
+    @Test
+    fun voiceInputService_emitsFinalizationCompleteOnlyWhenLastPendingFinalFinishes() {
+        val service = Robolectric.setupService(VoiceInputService::class.java)
+        val pendingField = VoiceInputService::class.java.getDeclaredField("pendingFinalCount").apply { isAccessible = true }
+        val clientField = VoiceInputService::class.java.getDeclaredField("clientMessenger").apply { isAccessible = true }
+        val executorField = VoiceInputService::class.java.getDeclaredField("dispatchExecutor").apply { isAccessible = true }
+        val workerListenerField = VoiceInputService::class.java.getDeclaredField("workerListener").apply { isAccessible = true }
+
+        val finalizationCompleteCount = AtomicInteger(0)
+        val finalsReceived = mutableListOf<String>()
+        val clientHandler = Handler(Looper.getMainLooper()) { msg ->
+            when (msg.what) {
+                VoiceIpcProtocol.EVENT_FINAL_TRANSCRIPTION ->
+                    msg.data?.getString(VoiceIpcProtocol.KEY_FINAL_TEXT)?.let { finalsReceived.add(it) }
+                VoiceIpcProtocol.EVENT_FINALIZATION_COMPLETE ->
+                    finalizationCompleteCount.incrementAndGet()
+            }
+            true
+        }
+        clientField.set(service, Messenger(clientHandler))
+        (pendingField.get(service) as AtomicInteger).set(2)
+
+        val listener = workerListenerField.get(service) as WhisperWorkerClient.Listener
+        val executor = executorField.get(service) as ExecutorService
+
+        // First of two pending finals completes -> must commit text WITHOUT emitting FINALIZATION_COMPLETE yet
+        listener.onTranscribeResult(
+            requestId = 1L,
+            generation = 1L,
+            isFinal = true,
+            rawText = "first chunk",
+            elapsedMs = 400L,
+            rtf = 0.35f,
+            errorMessage = null,
+            nativeAvailable = true
+        )
+        val drain1 = CountDownLatch(1)
+        executor.execute { drain1.countDown() }
+        assertTrue(drain1.await(3, TimeUnit.SECONDS))
+        ShadowLooper.runUiThreadTasks()
+
+        assertEquals(listOf("first chunk"), finalsReceived)
+        assertEquals(0, finalizationCompleteCount.get())
+
+        // Second (last) pending final completes -> now FINALIZATION_COMPLETE must fire once
+        listener.onTranscribeResult(
+            requestId = 2L,
+            generation = 2L,
+            isFinal = true,
+            rawText = "second chunk",
+            elapsedMs = 300L,
+            rtf = 0.35f,
+            errorMessage = null,
+            nativeAvailable = true
+        )
+        val drain2 = CountDownLatch(1)
+        executor.execute { drain2.countDown() }
+        assertTrue(drain2.await(3, TimeUnit.SECONDS))
+        ShadowLooper.runUiThreadTasks()
+
+        assertEquals(listOf("first chunk", "second chunk"), finalsReceived)
+        assertEquals(1, finalizationCompleteCount.get())
+    }
+
+    @Test
+    fun voiceInputConnection_coalescesConcurrentConnectAndStartWhileBindingPending() {
+        val baseContext = ApplicationProvider.getApplicationContext<Context>()
+        val bindCalls = AtomicInteger(0)
+        val startServiceCalls = AtomicInteger(0)
+        val trackingContext = object : ContextWrapper(baseContext) {
+            override fun startService(service: Intent?): android.content.ComponentName? {
+                startServiceCalls.incrementAndGet()
+                return android.content.ComponentName(baseContext, VoiceInputService::class.java)
+            }
+
+            override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean {
+                bindCalls.incrementAndGet()
+                return true
+            }
+        }
+
+        val connection = VoiceInputConnection(
+            trackingContext,
+            object : VoiceInputConnection.VoiceConnectionListener {
+                override fun onRmsChanged(rms: Float) {}
+                override fun onStateChanged(state: VoiceIpcProtocol.ServiceState) {}
+                override fun onSpeechActivity(isSpeaking: Boolean) {}
+                override fun onError(message: String) {}
+                override fun onTranscriptionPreview(text: String) {}
+                override fun onFinalTranscription(text: String) {}
+            }
+        )
+
+        connection.connectAndStart(1)
+        connection.connectAndStart(2)
+
+        assertTrue(connection.isConnectedOrConnecting())
+        assertEquals(1, startServiceCalls.get())
+        assertEquals(1, bindCalls.get())
+    }
+
+    @Test
+    fun voiceInputView_secondStopDoesNotAbortActiveFlushAndCommitsMultipleFinals() {
+        val baseContext = ApplicationProvider.getApplicationContext<Context>()
+        helium314.keyboard.latin.settings.Settings.init(baseContext)
+        helium314.keyboard.latin.settings.Settings.getInstance().loadSettings(baseContext)
+        val view = android.view.LayoutInflater.from(
+            android.view.ContextThemeWrapper(baseContext, helium314.keyboard.latin.R.style.platformActivityTheme)
+        ).inflate(helium314.keyboard.latin.R.layout.voice_input_view, null) as VoiceInputView
+
+        val isVoiceActiveField = VoiceInputView::class.java.getDeclaredField("isVoiceActive").apply { isAccessible = true }
+        val hasLiveSpeechField = VoiceInputView::class.java.getDeclaredField("hasLiveSpeechInUtterance").apply { isAccessible = true }
+        val keyboardListenerField = VoiceInputView::class.java.getDeclaredField("keyboardActionListener").apply { isAccessible = true }
+        val voiceConnectionField = VoiceInputView::class.java.getDeclaredField("voiceConnection").apply { isAccessible = true }
+        val connectionListenerField = VoiceInputView::class.java.getDeclaredField("connectionListener").apply { isAccessible = true }
+
+        val committedTexts = mutableListOf<String>()
+        val actionListener = object : helium314.keyboard.keyboard.KeyboardActionListener.Adapter() {
+            override fun onTextInput(text: String?) {
+                if (text != null) committedTexts.add(text)
+            }
+        }
+
+        val trackingContext = object : ContextWrapper(baseContext) {
+            override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean = true
+            override fun unbindService(conn: ServiceConnection) {}
+            override fun stopService(name: Intent?): Boolean = true
+        }
+        val connListener = connectionListenerField.get(view) as VoiceInputConnection.VoiceConnectionListener
+        val connection = VoiceInputConnection(trackingContext, connListener)
+        val isBoundField = VoiceInputConnection::class.java.getDeclaredField("isBound").apply { isAccessible = true }
+        val serviceMessengerField = VoiceInputConnection::class.java.getDeclaredField("serviceMessenger").apply { isAccessible = true }
+        isBoundField.setBoolean(connection, true)
+        serviceMessengerField.set(connection, Messenger(Handler(Looper.getMainLooper())))
+
+        isVoiceActiveField.setBoolean(view, true)
+        hasLiveSpeechField.setBoolean(view, true)
+        keyboardListenerField.set(view, actionListener)
+        voiceConnectionField.set(view, connection)
+
+        // First stop (finish_input_view) starts deferred flush; second stop (lite_mode_single_modal) must NOT cancel it
+        view.stopVoiceInput("finish_input_view")
+        assertTrue(view.hasPendingFlush())
+        view.stopVoiceInput("lite_mode_single_modal")
+        assertTrue(view.hasPendingFlush())
+
+        connListener.onFinalTranscription("chunk one")
+        connListener.onFinalTranscription("chunk two")
+        ShadowLooper.runUiThreadTasks()
+
+        assertTrue(view.hasPendingFlush())
+        assertEquals(listOf("chunk one", "chunk two"), committedTexts)
+
+        connListener.onFinalizationComplete()
+        ShadowLooper.runUiThreadTasks()
+        assertFalse(view.hasPendingFlush())
+    }
+
+    @Test
+    fun voiceInputView_previewFallbackPreventsDuplicateLateFinal_whileSpacePauseCommitsNormally() {
+        val baseContext = ApplicationProvider.getApplicationContext<Context>()
+        helium314.keyboard.latin.settings.Settings.init(baseContext)
+        helium314.keyboard.latin.settings.Settings.getInstance().loadSettings(baseContext)
+        val view = android.view.LayoutInflater.from(
+            android.view.ContextThemeWrapper(baseContext, helium314.keyboard.latin.R.style.platformActivityTheme)
+        ).inflate(helium314.keyboard.latin.R.layout.voice_input_view, null) as VoiceInputView
+
+        val isVoiceActiveField = VoiceInputView::class.java.getDeclaredField("isVoiceActive").apply { isAccessible = true }
+        val hasLiveSpeechField = VoiceInputView::class.java.getDeclaredField("hasLiveSpeechInUtterance").apply { isAccessible = true }
+        val keyboardListenerField = VoiceInputView::class.java.getDeclaredField("keyboardActionListener").apply { isAccessible = true }
+        val voiceConnectionField = VoiceInputView::class.java.getDeclaredField("voiceConnection").apply { isAccessible = true }
+        val connectionListenerField = VoiceInputView::class.java.getDeclaredField("connectionListener").apply { isAccessible = true }
+        val flushAndRunMethod = VoiceInputView::class.java.getDeclaredMethod(
+            "flushAndRunKeyAction",
+            Function0::class.java
+        ).apply { isAccessible = true }
+
+        val committedTexts = mutableListOf<String>()
+        var deferredKeyCount = 0
+        val actionListener = object : helium314.keyboard.keyboard.KeyboardActionListener.Adapter() {
+            override fun onTextInput(text: String?) {
+                if (text != null) committedTexts.add(text)
+            }
+        }
+
+        val trackingContext = object : ContextWrapper(baseContext) {
+            override fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean = true
+            override fun unbindService(conn: ServiceConnection) {}
+            override fun stopService(name: Intent?): Boolean = true
+        }
+        val connListener = connectionListenerField.get(view) as VoiceInputConnection.VoiceConnectionListener
+        val connection = VoiceInputConnection(trackingContext, connListener)
+        val isBoundField = VoiceInputConnection::class.java.getDeclaredField("isBound").apply { isAccessible = true }
+        val serviceMessengerField = VoiceInputConnection::class.java.getDeclaredField("serviceMessenger").apply { isAccessible = true }
+        isBoundField.setBoolean(connection, true)
+        serviceMessengerField.set(connection, Messenger(Handler(Looper.getMainLooper())))
+
+        isVoiceActiveField.setBoolean(view, true)
+        hasLiveSpeechField.setBoolean(view, true)
+        keyboardListenerField.set(view, actionListener)
+        voiceConnectionField.set(view, connection)
+
+        // 1. Preview arrives, then engine errors -> preview fallback commits once
+        connListener.onTranscriptionPreview("hello world")
+        ShadowLooper.runUiThreadTasks()
+        connListener.onError("timeout")
+        ShadowLooper.runUiThreadTasks()
+        assertEquals(listOf("hello world"), committedTexts)
+
+        // 2. Late final arrives for the same utterance -> must be ignored (no duplicate commit!)
+        connListener.onFinalTranscription("hello world")
+        ShadowLooper.runUiThreadTasks()
+        assertEquals(listOf("hello world"), committedTexts)
+
+        // 3. New utterance starts -> normal Space-pause (flushAndRunKeyAction) + final commits once & runs key action
+        view.resumeVoiceInput()
+        connListener.onStateChanged(VoiceIpcProtocol.ServiceState.RECORDING)
+        connListener.onSpeechActivity(true)
+        ShadowLooper.runUiThreadTasks()
+
+        val deferredAction: () -> Unit = { deferredKeyCount++ }
+        flushAndRunMethod.invoke(view, deferredAction)
+        connListener.onFinalTranscription("next phrase")
+        ShadowLooper.runUiThreadTasks()
+
+        assertEquals(listOf("hello world", "next phrase"), committedTexts)
+        assertEquals(1, deferredKeyCount)
+    }
 }

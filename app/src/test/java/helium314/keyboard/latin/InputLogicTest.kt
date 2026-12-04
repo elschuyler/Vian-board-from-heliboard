@@ -3,6 +3,7 @@ package helium314.keyboard.latin
 
 import android.os.Handler
 import android.os.Message
+import android.os.SystemClock
 import android.text.InputType
 import android.view.inputmethod.*
 import androidx.core.content.edit
@@ -38,12 +39,16 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowLog
+import org.robolectric.shadows.ShadowSystemClock
+import java.time.Duration
 import java.util.*
 import kotlin.math.min
 import kotlin.streams.asSequence
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 @RunWith(RobolectricTestRunner::class)
 @Config(shadows = [
@@ -744,6 +749,251 @@ class InputLogicTest {
     // ------- helper functions ---------
 
     // should be called before every test, so the same state is guaranteed
+    // ---- Slow InputConnection & Cursor Jump-Back hardening tests ----
+
+    @Test
+    fun staleResumeSuggestions_isIgnoredAfterSubsequentTyping() {
+        setText("hello world")
+
+        // Move cursor to index 3 and enqueue delayed MSG_RESUME_SUGGESTIONS without running it yet
+        val oldStart = selectionStart
+        val oldEnd = selectionEnd
+        selectionStart = 3
+        selectionEnd = 3
+        latinIME.onUpdateSelection(oldStart, oldEnd, 3, 3, composingStart, composingEnd)
+        assertTrue(delayedMessages.any { it.what == 4 }, "Expected queued MSG_RESUME_SUGGESTIONS")
+
+        // User immediately types 'x' before the delayed MSG_RESUME_SUGGESTIONS fires
+        latinIME.onEvent(Event.createEventForCodePointFromUnknownSource('x'.code))
+        assertEquals("helxlo world", text)
+        assertEquals(4, selectionStart)
+        assertEquals(4, connection.expectedSelectionStart)
+
+        // Dispatch all messages (including the stale MSG_RESUME_SUGGESTIONS captured by ShadowHandler)
+        handleMessages()
+
+        // Stale MSG_RESUME_SUGGESTIONS must be dropped rather than resetting composing/cursor backward
+        assertEquals("helxlo world", text)
+        assertEquals(4, selectionStart)
+        assertEquals(4, connection.expectedSelectionStart)
+        assertEquals(4, connection.expectedSelectionEnd)
+        checkConnectionConsistency()
+    }
+
+    @Test
+    fun slowInputConnection_persistsFiveSecondsAndSkipsResumeSuggestionsIpc() {
+        setText("hello there")
+        val detectMethod = RichInputConnection::class.java.getDeclaredMethod(
+            "detectLaggyConnection",
+            Int::class.javaPrimitiveType,
+            Long::class.javaPrimitiveType,
+            Long::class.javaPrimitiveType
+        ).apply { isAccessible = true }
+
+        // Trigger slow InputConnection detection (900ms >= 800ms timeout)
+        detectMethod.invoke(connection, 1 /* GET_TEXT_AFTER_CURSOR */, 800L, SystemClock.uptimeMillis() - 900L)
+        assertTrue(connection.hasSlowInputConnection())
+
+        // Fast call (< 160ms) must NOT prematurely wipe slow state anymore
+        detectMethod.invoke(connection, 0 /* GET_TEXT_BEFORE_CURSOR */, 800L, SystemClock.uptimeMillis() - 10L)
+        assertTrue(connection.hasSlowInputConnection())
+
+        // Persists past 4 seconds, expires after 5+ seconds
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(4))
+        assertTrue(connection.hasSlowInputConnection())
+
+        // While slow IC is active, restartSuggestionsOnWordTouchedByCursor must skip IPC calls
+        var afterCalls = 0
+        var beforeCalls = 0
+        val icField = RichInputConnection::class.java.getDeclaredField("mIC").apply { isAccessible = true }
+        val baseIc = latinIME.currentInputConnection
+        val countingIc = object : InputConnectionWrapper(baseIc, false) {
+            override fun getTextAfterCursor(n: Int, flags: Int): CharSequence? {
+                afterCalls++
+                return super.getTextAfterCursor(n, flags)
+            }
+            override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence? {
+                beforeCalls++
+                return super.getTextBeforeCursor(n, flags)
+            }
+        }
+        val parentProxy = object : android.inputmethodservice.InputMethodService() {
+            override fun getCurrentInputConnection(): InputConnection = countingIc
+        }
+        val parentField = RichInputConnection::class.java.getDeclaredField("mParent").apply { isAccessible = true }
+        val originalParent = parentField.get(connection)
+        try {
+            parentField.set(connection, parentProxy)
+            icField.set(connection, countingIc)
+            inputLogic.restartSuggestionsOnWordTouchedByCursor(settingsValues, currentScript)
+            assertEquals(0, afterCalls, "Slow IC must skip getTextAfterCursor IPC in restartSuggestionsOnWordTouchedByCursor")
+            assertEquals(0, beforeCalls, "Slow IC must skip getTextBeforeCursor IPC in restartSuggestionsOnWordTouchedByCursor")
+        } finally {
+            parentField.set(connection, originalParent)
+            icField.set(connection, latinIME.currentInputConnection)
+        }
+
+        // After 5 seconds total elapsed, slow IC state clears naturally
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+        assertFalse(connection.hasSlowInputConnection())
+    }
+
+    @Test
+    fun slowInputConnection_isBelatedExpectedUpdateIgnoresLagEchoesButAllowsExplicitCursorTap() {
+        setText("")
+        chainInput("hello")
+        assertEquals(5, connection.expectedSelectionStart)
+        assertEquals(5, connection.expectedSelectionEnd)
+
+        val lastSlowField = RichInputConnection::class.java.getDeclaredField("mLastSlowInputConnectionTime")
+            .apply { isAccessible = true }
+        lastSlowField.setLong(connection, SystemClock.uptimeMillis())
+        assertTrue(connection.hasSlowInputConnection())
+
+        // 1. Editor catches up to cursor 5 with lagging shorter composing span (0..2), oldSel=3 -> belated
+        assertTrue(connection.isBelatedExpectedUpdate(3, 5, 3, 5, 0, 2))
+
+        // 2. Editor emits out-of-order lagging cursor echo backward inside active composing span (old=4 -> new=2), old != 5 -> belated
+        assertTrue(connection.isBelatedExpectedUpdate(4, 2, 4, 2, 0, 2))
+
+        // 3. Editor was already caught up (old=5) and user taps back to index 2 -> explicit cursor move (not belated)
+        assertFalse(connection.isBelatedExpectedUpdate(5, 2, 5, 2, 0, 5))
+    }
+
+    @Test
+    fun slowInputConnection_offThreadOrSlowConsistencyDoesNotWipeComposingText() {
+        setText("")
+        chainInput("hello")
+        assertEquals("hello", connectionComposingText)
+        assertEquals("hello", text)
+
+        val getTextMethod = RichInputConnection::class.java.getDeclaredMethod(
+            "getTextBeforeCursorAndDetectLaggyConnection",
+            Int::class.javaPrimitiveType,
+            Long::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType
+        ).apply { isAccessible = true }
+        val lastSlowField = RichInputConnection::class.java.getDeclaredField("mLastSlowInputConnectionTime")
+            .apply { isAccessible = true }
+        val icField = RichInputConnection::class.java.getDeclaredField("mIC").apply { isAccessible = true }
+        val parentField = RichInputConnection::class.java.getDeclaredField("mParent").apply { isAccessible = true }
+        val originalParent = parentField.get(connection)
+        val baseIc = latinIME.currentInputConnection
+        // Simulate a lagging app returning stale truncated text "hel"
+        val staleIc = object : InputConnectionWrapper(baseIc, false) {
+            override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence = "hel"
+        }
+        val parentProxy = object : android.inputmethodservice.InputMethodService() {
+            override fun getCurrentInputConnection(): InputConnection = staleIc
+        }
+
+        try {
+            parentField.set(connection, parentProxy)
+            icField.set(connection, staleIc)
+
+            // 1. Slow IC on main thread must not wipe composing text
+            lastSlowField.setLong(connection, SystemClock.uptimeMillis())
+            getTextMethod.invoke(connection, 0, 450L, 40, 0)
+            assertEquals("hello", connectionComposingText)
+
+            // 2. Background thread check with healthy IC must not wipe composing text
+            lastSlowField.setLong(connection, -10_000L)
+            var workerError: Throwable? = null
+            val worker = Thread {
+                try {
+                    getTextMethod.invoke(connection, 0, 450L, 40, 0)
+                } catch (t: Throwable) {
+                    workerError = t
+                }
+            }
+            worker.start()
+            worker.join(2000)
+            assertEquals(null, workerError)
+            assertEquals("hello", connectionComposingText)
+
+            // 3. Main thread while actively composing must not wipe composing text
+            getTextMethod.invoke(connection, 0, 450L, 40, 0)
+            assertEquals("hello", connectionComposingText)
+        } finally {
+            parentField.set(connection, originalParent)
+            icField.set(connection, latinIME.currentInputConnection)
+        }
+
+        // Subsequent space commits cleanly without repeating "hello"
+        input(' ')
+        assertEquals("hello ", text)
+    }
+
+    @Test
+    fun slowInputConnection_batchEditWatchdogAllowsSlowStallUnder3s() {
+        setText("hello")
+        connection.beginBatchEdit()
+        ShadowSystemClock.advanceBy(Duration.ofMillis(1500))
+        assertTrue(connection.isBatchEdit(), "Batch edit must remain active during 1500ms stall (< 3000ms)")
+
+        ShadowSystemClock.advanceBy(Duration.ofMillis(2000))
+        assertFalse(connection.isBatchEdit(), "Batch edit watchdog must reset hung edits > 3000ms")
+    }
+
+    @Test
+    fun slowInputConnection_postCommitLaggingEchoAndFirstStallRestartSuggestions() {
+        setText("")
+        chainInput("hello")
+        input(' ')
+        assertEquals("hello ", text)
+        assertEquals(6, connection.expectedSelectionStart)
+        assertEquals("", connectionComposingText)
+
+        // Post-commit lagging cursor echo under slow IC must be treated as belated
+        val lastSlowField = RichInputConnection::class.java.getDeclaredField("mLastSlowInputConnectionTime")
+            .apply { isAccessible = true }
+        lastSlowField.setLong(connection, SystemClock.uptimeMillis())
+        assertTrue(connection.isBelatedExpectedUpdate(0, 5, 0, 5, 0, 5))
+        // Explicit tap after editor caught up must NOT be treated as belated
+        assertFalse(connection.isBelatedExpectedUpdate(6, 2, 6, 2, -1, -1))
+
+        // Reset slow IC and test first-stall abort inside restartSuggestionsOnWordTouchedByCursor
+        lastSlowField.setLong(connection, -10_000L)
+        assertFalse(connection.hasSlowInputConnection())
+        val icField = RichInputConnection::class.java.getDeclaredField("mIC").apply { isAccessible = true }
+        val parentField = RichInputConnection::class.java.getDeclaredField("mParent").apply { isAccessible = true }
+        val originalParent = parentField.get(connection)
+        val baseIc = latinIME.currentInputConnection
+        var setComposingCalls = 0
+        val stallingIc = object : InputConnectionWrapper(baseIc, false) {
+            override fun getTextAfterCursor(n: Int, flags: Int): CharSequence? {
+                ShadowSystemClock.advanceBy(Duration.ofMillis(500))
+                return super.getTextAfterCursor(n, flags)
+            }
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                setComposingCalls++
+                return super.setComposingText(text, newCursorPosition)
+            }
+            override fun setComposingRegion(start: Int, end: Int): Boolean {
+                setComposingCalls++
+                return super.setComposingRegion(start, end)
+            }
+        }
+        val parentProxy = object : android.inputmethodservice.InputMethodService() {
+            override fun getCurrentInputConnection(): InputConnection = stallingIc
+        }
+
+        // Move back onto "hello" then trigger restartSuggestionsOnWordTouchedByCursor with 500ms IPC stall
+        setText("hello")
+        try {
+            parentField.set(connection, parentProxy)
+            icField.set(connection, stallingIc)
+            inputLogic.restartSuggestionsOnWordTouchedByCursor(settingsValues, currentScript)
+            assertTrue(connection.hasSlowInputConnection())
+            assertEquals(0, setComposingCalls, "First slow IPC stall in getWordRangeAtCursor must abort restartSuggestions")
+            assertEquals("hello", text)
+        } finally {
+            parentField.set(connection, originalParent)
+            icField.set(connection, latinIME.currentInputConnection)
+        }
+    }
+
     @BeforeTest
     fun reset() {
         // reset input connection & facilitator

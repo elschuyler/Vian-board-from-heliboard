@@ -127,9 +127,11 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
         ) {
             if (dispatchExecutor.isShutdown) {
                 if (isFinal) {
-                    pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
+                    val remaining = pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
                     isTranscribing.set(false)
-                    notifyFinalizationComplete()
+                    if (remaining == 0) {
+                        notifyFinalizationComplete()
+                    }
                 } else {
                     isTranscribing.set(false)
                 }
@@ -174,8 +176,8 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
                         val remaining = pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
                         if (remaining == 0) {
                             isTranscribing.set(false)
+                            notifyFinalizationComplete()
                         }
-                        notifyFinalizationComplete()
                     } else if (pendingFinalCount.get() == 0) {
                         isTranscribing.set(false)
                     }
@@ -275,20 +277,32 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
         if (!isMemoryPressureTrimLevel(level, isActiveSession)) {
             return
         }
+        trimBackendForMemoryPressure("onTrimMemory (level=$level)")
+    }
+
+    private fun trimBackendForMemoryPressure(source: String) {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am?.getMemoryInfo(memInfo)
         val availMb = memInfo.availMem / (1024L * 1024L)
-        LogCatcher.w(TAG, "Pausing voice & trimming :voice worker onTrimMemory (level=$level, availMB=$availMb)")
+        LogCatcher.w(TAG, "Closing :voice worker & pausing voice backend on $source (availMB=$availMb)")
         if (currentState == VoiceIpcProtocol.ServiceState.RECORDING) {
-            pauseEngineOnFailure("Low memory", releasePipeline = false, releaseModel = true)
+            pauseEngineOnFailure("Low memory freed", releasePipeline = true, releaseModel = false)
         } else {
+            cancellationEpoch.incrementAndGet()
+            if (currentState == VoiceIpcProtocol.ServiceState.PAUSED) {
+                try {
+                    audioPipeline?.release()
+                } catch (_: Throwable) {
+                }
+                audioPipeline = null
+            }
             synchronized(bufferLock) {
                 audioBuffer = null
                 audioSampleCount = 0
             }
-            workerClient?.unbindAndRelease()
         }
+        workerClient?.unbindAndRelease()
     }
 
     override fun onDestroy() {
@@ -339,6 +353,9 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
                 releaseAudioPipeline()
                 workerClient?.unbindAndRelease()
                 stopSelf()
+            }
+            VoiceIpcProtocol.CMD_TRIM_MEMORY -> {
+                trimBackendForMemoryPressure("client trim")
             }
         }
         return true
@@ -653,7 +670,9 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
                     if (releaseBufferAfter) {
                         audioBuffer = null
                     }
-                    notifyFinalizationComplete()
+                    if (pendingFinalCount.get() == 0) {
+                        notifyFinalizationComplete()
+                    }
                     return
                 }
                 samples = buf.copyOf(audioSampleCount)
@@ -669,7 +688,9 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
         }
 
         if (dispatchExecutor.isShutdown) {
-            notifyFinalizationComplete()
+            if (pendingFinalCount.get() == 0) {
+                notifyFinalizationComplete()
+            }
             return
         }
         val cancelEpoch = cancellationEpoch.get()
@@ -681,15 +702,18 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
                     val remaining = pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
                     if (remaining == 0) {
                         isTranscribing.set(false)
+                        notifyFinalizationComplete()
                     }
-                    notifyFinalizationComplete()
                     return@execute
                 }
                 val modelFile = VoiceModelManager.getActiveModelFile(applicationContext)
                 if (!modelFile.exists() || modelFile.length() <= 1024 * 1024) {
                     LogCatcher.i(TAG, "Raw audio captured (${samples.size} samples); no Whisper model loaded")
-                    pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
-                    notifyFinalizationComplete()
+                    val remaining = pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
+                    if (remaining == 0) {
+                        isTranscribing.set(false)
+                        notifyFinalizationComplete()
+                    }
                     return@execute
                 }
 
@@ -722,15 +746,19 @@ class VoiceInputService : Service(), AudioRecordPipeline.AudioPipelineListener {
                     )
                 } catch (t: Throwable) {
                     isTranscribing.set(false)
-                    pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
-                    notifyFinalizationComplete()
+                    val remaining = pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
+                    if (remaining == 0) {
+                        notifyFinalizationComplete()
+                    }
                     LogCatcher.e(TAG, "Failed dispatching final inference to :voice worker", t)
                     pauseEngineOnFailure("Engine stopped (${t.javaClass.simpleName})", releasePipeline = true, releaseModel = true)
                 }
             }
         } catch (t: Throwable) {
-            pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
-            notifyFinalizationComplete()
+            val remaining = pendingFinalCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
+            if (remaining == 0) {
+                notifyFinalizationComplete()
+            }
             LogCatcher.e(TAG, "Failed to enqueue final inference", t)
             pauseEngineOnFailure("Engine stopped", releasePipeline = true, releaseModel = true)
         }

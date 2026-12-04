@@ -102,7 +102,7 @@ Java_helium314_keyboard_latin_voice_WhisperEngine_fullTranscribe(
     wparams.print_timestamps = false;
     wparams.translate = false;
     wparams.no_context = true;
-    wparams.single_segment = true;
+    wparams.single_segment = false;
     wparams.suppress_blank = true;
     wparams.suppress_non_speech_tokens = true;
 

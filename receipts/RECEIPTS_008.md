@@ -332,3 +332,56 @@
   - **Not tested locally**: Live edge-to-edge UI layout of `TopAppBar` below Android status bar and `VaultSelectionBottomBar` above 3-button / gesture bottom navigation bar on hardware or emulator (not executed locally; awaits GitHub Actions CI APK build & on-device install).
 - **Deviation from requested**: None.
 - **Known issue or follow-up needed**: Pre-existing `debug.keystore.base64` and fallback `"android"`/`"androiddebugkey"` strings in `app/build.gradle.kts` (`lines 34-36`) remain in the workspace outside scope (tracked in Security Findings). Verify status-bar clearance, bottom-bar inset clearance above system navigation, long-press selection actions, and search-to-long-press IME dismissal on physical device after GitHub Actions CI build.
+
+### Receipt 008-11
+- **Timestamp**: 2026-12-03T15:15:00-08:00
+- **Requested**:
+  - Fix false Privacy Vault pill appearing after typing `"the "` (`"hous..."` match via next-word prediction) while preserving current typing behavior and adding zero-PII display logging; fix cursor "jump back" glitches and `Slow InputConnection` IPC storms reported in on-device logs (`ANR(6)` / `GET_TEXT_AFTER_CURSOR` / `GET_WORD_RANGE_AT_CURSOR`). Also sync `BLUEPRINT.md` with prior on-disk Phases 123–124 and new Phase 125.
+- **Exact files touched**:
+  - `app/src/main/java/helium314/keyboard/latin/LatinIME.java`
+  - `app/src/main/java/helium314/keyboard/latin/database/VaultDao.kt`
+  - `app/src/main/java/helium314/keyboard/latin/RichInputConnection.java`
+  - `app/src/main/java/helium314/keyboard/latin/inputlogic/InputLogic.java`
+  - `app/src/test/java/helium314/keyboard/PrivacyVaultPillTest.kt`
+  - `app/src/test/java/helium314/keyboard/latin/InputLogicTest.kt`
+  - `BLUEPRINT.md`
+  - `receipts/RECEIPTS_008.md`
+- **What was actually done**:
+  1. **Privacy Vault Prediction & Boundary Fix (`LatinIME.java`, `VaultDao.kt`)**: Gated `suggestedWords` loops in `LatinIME.setSuggestedWords()` with `!suggestedWords.isPrediction()` so bigram next-word guesses (e.g., `"house"` after `"the "`) do not trigger Privacy Vault pills while keeping active typing (`INPUT_STYLE_TYPING`) intact. Enforced word-boundary checks (`isBoundary3`/`isBoundary4`) in `VaultDao.hasTriggerMatch()` and `VaultDao.findMatchForTextBeforeCursor()` Step 1 so mid-word suffixes cannot match trailing-space shortcuts. Added zero-PII `LogCatcher.i("PrivacyVault", ...)` display telemetry (`source`, `replaceLen`, `entryId`, `style`).
+  2. **Cursor Jump-Back & Slow-IC Hardening (`LatinIME.java`, `RichInputConnection.java`, `InputLogic.java`)**: Fenced `MSG_RESUME_SUGGESTIONS` with `mSelectionUpdateGeneration` in `UIHandler` and cancelled pending resume-suggestions messages in `InputLogic.onTextInput`, `onCodeInput`, and `onStartBatchInput`. Extended `SLOW_INPUTCONNECTION_PERSIST_MS` from 1s to 5s without early fast-call reset in `detectLaggyConnection()`, skipped `restartSuggestionsOnWordTouchedByCursor()` IPC and `onStartInputViewInternal()` after-cursor IPC when `hasSlowInputConnection()` is true, and ignored slow-IC lagging mid-composing selection echoes in `isBelatedExpectedUpdate()` when `oldSelStart != mExpectedSelStart`.
+  3. **Tests**: Added 2 tests in `PrivacyVaultPillTest` (8/8) and 3 tests in `InputLogicTest`.
+- **How it was verified**:
+  - Local Gradle/Robolectric/JVM/R8/lintVital/applet verification only:
+    - **114/114 tests PASSED** (`0` failures, `0` errors, `0` skipped) across **20 suites** (`BackupCryptoTest` [7], `ChevronIncognitoToggleTest` [5], `DesktopShortcutsTest` [6], `InputTest` [6], `InputLogicTest` [3 targeted], `KdbxAttachmentTest` [1], `KeySpecParserTest` [2], `KeyboardHintsAndNumberRowTest` [4], `LayoutTest` [1], `LiteDictionaryDropTest` [1], `PrivacyVaultPillTest` [8], `SaveGestureDataTest` [3], `SecurityVaultManagementTest` [6], `SpellCheckerTest` [2], `StabilizationHardeningTest` [11], `StabilizationRegressionTest` [11], `SubtypeTest` [2], `VaultLockoutTest` [7], `VoiceActionsTest` [11], `WhisperWorkerSplitTest` [17]).
+    - `gradle :app:assembleMinifiedDebug :app:lintVitalMinifiedDebug --no-daemon --console=plain` and `compile_applet` passed (`BUILD SUCCESSFUL`).
+  - **Not tested locally**: Real-device typing after `"the "`, slow-editor lag simulation in target Android apps, and GitHub Actions CI APK installation.
+- **Deviation from requested**: Recorded pre-existing on-disk Phases 123–124 in `BLUEPRINT.md` alongside Phase 125 so the blueprint ledger stays continuous.
+- **Known issue or follow-up needed**: Unfiltered `:app:testDebugUnitTest` still has 18 pre-existing upstream HeliBoard failures (`ParserTest`, `XLinkTest`, `SuggestTest`, `StringUtilsTest`, `InputLogicTest.insertLetterIntoWordHangulFails`) due to pruned non-`en`/`fr` assets and missing `runTests` buildType. Auto-generated `debug.keystore`, pre-existing `debug.keystore.base64` (both gitignored in `.gitignore`), and fallback `"android"`/`"androiddebugkey"` strings in `app/build.gradle.kts` (`lines 34-36`) remain on disk outside scope (`delete_file` cannot decode binary `debug.keystore` and system guidelines restrict keystore modification). Verify `"the "` typing, `"hous"` active typing pill, and fast typing smoothness on physical device after GitHub Actions CI APK build.
+
+### Receipt 008-12
+- **Timestamp**: 2026-12-04T09:48:00-08:00
+- **Requested**:
+  - Implement Phase 126: Privacy Vault Option 1B-ii (trigger only on `shortcut` or start-of-`phrase` counting spaces, eliminating middle-word matches and unrelated dictionary-suggestion pills), Option 2B (prevent word repetition under RAM pressure / slow `InputConnection` via cache synchronization, non-wiping consistency guards, tuned timeouts, post-IPC slow checks, and post-commit echo tracking), and Voice preview-fallback late-final duplicate commit guard.
+- **Exact files touched**:
+  - `app/src/main/java/helium314/keyboard/latin/database/VaultDao.kt`
+  - `app/src/main/java/helium314/keyboard/latin/LatinIME.java`
+  - `app/src/main/java/helium314/keyboard/latin/RichInputConnection.java`
+  - `app/src/main/java/helium314/keyboard/latin/inputlogic/InputLogic.java`
+  - `app/src/main/java/helium314/keyboard/latin/voice/VoiceInputView.kt`
+  - `app/src/test/java/helium314/keyboard/PrivacyVaultPillTest.kt`
+  - `app/src/test/java/helium314/keyboard/latin/InputLogicTest.kt`
+  - `app/src/test/java/helium314/keyboard/latin/voice/WhisperWorkerSplitTest.kt`
+  - `BLUEPRINT.md`
+  - `receipts/RECEIPTS_008.md`
+- **What was actually done**:
+  1. **Privacy Vault Option 1B-ii (`VaultDao.kt`, `LatinIME.java`)**: Removed middle-word `p.split(...)` indexing in `rebuildTriggersLocked()` and removed `containsDelimitedTokenStartingWith` from `findMatchingEntryForWord()`; switched `hasTriggerMatch()`, `findMatchForTextBeforeCursor()`, and `findMatchingEntryForWord()` to word-boundary shortcut + start-of-phrase prefix matching (`>= 3` chars, spaces counted, preserving trailing whitespace via `word.trimStart()`); removed both `suggestedWords` loops from `LatinIME.setSuggestedWords()`.
+  2. **Slow-IC & Cache-Race Word Repetition Fix — Option 2B (`RichInputConnection.java`, `InputLogic.java`, `LatinIME.java`)**: Added `mCacheLock` around `mCommittedTextBeforeComposingText`/`mComposingText` access (outside IPC calls) and skipped IPC in `getNgramContextFromNthPreviousWord()` during `hasSlowInputConnection()`; restricted `getTextBeforeCursorAndDetectLaggyConnection()` consistency reload to UI thread + `!hasSlowInputConnection()` + `mNestLevel == 0` + empty composing text; lowered `SLOW_INPUT_CONNECTION_ON_PARTIAL_RELOAD_MS` (`800 -> 450`), raised `isBatchEdit()` watchdog (`1000 -> 3000`); re-checked `hasSlowInputConnection()` immediately after `getWordRangeAtCursor()` in `InputLogic.restartSuggestionsOnWordTouchedByCursor()` and at entry to `restartSuggestions()`, and guarded `LatinIME.onTextInput()`; tracked `mLastCommitTimeMs`/`mPreCommitSelStart` in `RichInputConnection.commitText()` -> `isBelatedExpectedUpdate()`.
+  3. **Voice Fallback Late-Final Guard (`VoiceInputView.kt`)**: Added `fallbackCommittedForUtterance` so late `onFinalTranscription()` after `commitUnfinalizedPreviewFallback()` (`onError` / `flush_timeout`) skips double-committing while keeping deferred key flush intact.
+  4. **Regression Tests**: Added 2 tests in `PrivacyVaultPillTest` (10/10), 3 tests in `InputLogicTest` (14/14 targeted), and 1 test in `WhisperWorkerSplitTest` (18/18).
+- **How it was verified**:
+  - Local Gradle/Robolectric/JVM/R8/lintVital/applet verification only (run offline against cached `/home/appuser/.m2` Robolectric SDK 36 jar via `JAVA_TOOL_OPTIONS`):
+    - **128/128** targeted tests PASSED (`0` failures, `0` errors, `0` skipped) across **20 suites** (`BackupCryptoTest` [7], `ChevronIncognitoToggleTest` [5], `DesktopShortcutsTest` [6], `InputTest` [6], `InputLogicTest` [14 targeted], `KdbxAttachmentTest` [1], `KeySpecParserTest` [2], `KeyboardHintsAndNumberRowTest` [4], `LayoutTest` [1], `LiteDictionaryDropTest` [1], `PrivacyVaultPillTest` [10], `SaveGestureDataTest` [3], `SecurityVaultManagementTest` [6], `SpellCheckerTest` [2], `StabilizationHardeningTest` [11], `StabilizationRegressionTest` [11], `SubtypeTest` [2], `VaultLockoutTest` [7], `VoiceActionsTest` [11], `WhisperWorkerSplitTest` [18]). Unfiltered `InputLogicTest` also ran (134/135 passed with only upstream intentional `insertLetterIntoWordHangulFails` failing).
+    - `gradle :app:assembleMinifiedDebug :app:lintVitalMinifiedDebug --no-daemon --console=plain` and `compile_applet` passed (`BUILD SUCCESSFUL`).
+  - **Not tested locally**: Live typing with target Android apps under real device RAM/CPU pressure, physical Privacy Vault entries on-device, and live Voice engine timeout/late-final recovery on hardware (awaits GitHub Actions CI APK build & install).
+- **Deviation from requested**: None.
+- **Known issue or follow-up needed**: Pre-existing gitignored `debug.keystore`, `debug.keystore.base64`, `.build-outputs/app-debug.apk`, and fallback keystore literals in `app/build.gradle.kts` (`lines 34-36`) remain untouched outside scope per system keystore guidelines. Verify Privacy Vault start-of-phrase/shortcut triggers, typing under heavy load without word duplication, and Voice modal behavior on physical device after GitHub Actions CI APK build.
