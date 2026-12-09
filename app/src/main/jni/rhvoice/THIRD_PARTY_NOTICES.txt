@@ -1,0 +1,29 @@
+Vianboard Offline Text-to-Speech — Third-Party Native Notices
+==============================================================
+
+1. RHVoice Core & HTS Engine Adapter
+   Upstream: https://github.com/RHVoice/RHVoice
+   Pinned Commit: 8a819d0b481bb40c4c62f5293d1997e5918625c9 (v1.18.5)
+   License: GNU Lesser General Public License v2.1+ (src/lib, src/include)
+            and GNU General Public License v2 / v3 (src/core).
+            See LICENSE.md, licenses/gpl-2.0.txt, and licenses/gpl-3.0.txt.
+   Configuration: Built offline with ENABLE_PKG=0, ENABLE_SONIC=0, and
+                  standard (non-HTS_EMBEDDED) vocoder settings. No voice or
+                  language data packages are bundled in this repository or APK.
+
+2. hts_engine API (modified by RHVoice)
+   Location: src/hts_engine/
+   License: Modified BSD License (see file headers and RHVoice NOTICE/LICENSE).
+
+3. Boost C++ Libraries (header-only minimal traced subset)
+   Location: external/boost/include/
+   License: Boost Software License - Version 1.0
+            See licenses/boost_LICENSE_1_0.txt.
+
+4. utfcpp (v4.2.1)
+   Location: src/third-party/utf8/
+   License: Boost Software License - Version 1.0.
+
+5. RapidXML
+   Location: src/third-party/rapidxml/
+   License: Boost Software License 1.0 / MIT License.
