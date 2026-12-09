@@ -369,7 +369,7 @@ object LogCatcher {
 
     @JvmStatic
     fun getActiveComponents(): List<ComponentInfo> {
-        return activeComponents.values.toList().filter {
+        val list = activeComponents.values.toList().filter {
             !it.status.equals("Stopped", ignoreCase = true) &&
             !it.status.equals("Idle", ignoreCase = true) &&
             !it.status.equals("Locked", ignoreCase = true) &&
@@ -377,7 +377,32 @@ object LogCatcher {
             !it.status.equals("Initialized", ignoreCase = true) &&
             // Dynamic check for VaultSessionManager expiry
             (it.name != "VaultSessionManager" || helium314.keyboard.security.VaultSessionManager.isAnySessionValid())
-        }.sortedBy { it.name }
+        }.toMutableList()
+        appContext?.let { ctx ->
+            val ttsStatus = helium314.keyboard.tts.TtsDiagnostics.readStatus(ctx)
+            if (ttsStatus.updatedAtMs > 0L &&
+                ttsStatus.engineState.isNotBlank() &&
+                !ttsStatus.engineState.equals("Stopped", ignoreCase = true) &&
+                !ttsStatus.engineState.equals("Not Configured", ignoreCase = true) &&
+                !ttsStatus.engineState.startsWith("Unloaded", ignoreCase = true)
+            ) {
+                val statusLabel = if (ttsStatus.activeVoice.isNotBlank()) {
+                    "${ttsStatus.engineState} (${ttsStatus.activeVoice})"
+                } else {
+                    ttsStatus.engineState
+                }
+                list.add(
+                    ComponentInfo(
+                        name = "RHVoiceTTS",
+                        category = "TTS",
+                        startedAt = ttsStatus.updatedAtMs,
+                        lastSeenAt = ttsStatus.updatedAtMs,
+                        status = statusLabel
+                    )
+                )
+            }
+        }
+        return list.sortedBy { it.name }
     }
 
     @JvmStatic
@@ -569,12 +594,26 @@ object LogCatcher {
     }
 
     @JvmStatic
+    fun getCombinedLogs(maxLines: Int = MAX_RING_BUFFER_SIZE): List<LogEntry> {
+        val mainLogs = getLogs(maxLines)
+        val ttsLogs = appContext?.let { ctx ->
+            helium314.keyboard.tts.TtsDiagnostics.readEntries(ctx, maxLines)
+        }.orEmpty()
+        if (ttsLogs.isEmpty()) return mainLogs
+        return (mainLogs + ttsLogs)
+            .distinctBy { "${it.timestamp}_${it.level}_${it.tag}_${it.message}" }
+            .sortedBy { it.timestamp }
+            .takeLast(maxLines)
+    }
+
+    @JvmStatic
     fun clearLogs() {
         clearEpoch.incrementAndGet()
         synchronized(ringBuffer) {
             ringBuffer.clear()
         }
         appContext?.let { ctx ->
+            helium314.keyboard.tts.TtsDiagnostics.clear(ctx)
             executeDiskTask {
                 try {
                     val file = File(ctx.filesDir, ACTIVE_LOG_FILE)
@@ -647,7 +686,8 @@ object LogCatcher {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Calendar.getInstance().time)
         val fileName = "VianBoard_Manual_Log_$timestamp.log"
         val crashReport = readLastCrashReport()
-        val entries = getLogs()
+        val entries = getCombinedLogs()
+        val ttsStatus = helium314.keyboard.tts.TtsDiagnostics.readStatus(context)
 
         val content = buildString {
             appendLine("=== VIANBOARD LOG EXPORT ===")
@@ -658,6 +698,14 @@ object LogCatcher {
             if (!crashReport.isNullOrBlank()) {
                 appendLine("--- PERSISTED CRASH REPORT ---")
                 appendLine(crashReport)
+                appendLine()
+            }
+            if (ttsStatus.updatedAtMs > 0L) {
+                appendLine("--- RHVOICE TTS STATUS ---")
+                appendLine("state=${ttsStatus.engineState}, voice=${ttsStatus.activeVoice}, sampleRate=${ttsStatus.lastSampleRateHz}, lastSynthMs=${ttsStatus.lastSynthMs}")
+                if (ttsStatus.lastError.isNotBlank()) {
+                    appendLine("lastError=${ttsStatus.lastError}")
+                }
                 appendLine()
             }
             appendLine("--- ACTIVE COMPONENTS (WHAT IS RUNNING) ---")

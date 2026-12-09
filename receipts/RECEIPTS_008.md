@@ -385,3 +385,49 @@
   - **Not tested locally**: Live typing with target Android apps under real device RAM/CPU pressure, physical Privacy Vault entries on-device, and live Voice engine timeout/late-final recovery on hardware (awaits GitHub Actions CI APK build & install).
 - **Deviation from requested**: None.
 - **Known issue or follow-up needed**: Pre-existing gitignored `debug.keystore`, `debug.keystore.base64`, `.build-outputs/app-debug.apk`, and fallback keystore literals in `app/build.gradle.kts` (`lines 34-36`) remain untouched outside scope per system keystore guidelines. Verify Privacy Vault start-of-phrase/shortcut triggers, typing under heavy load without word duplication, and Voice modal behavior on physical device after GitHub Actions CI APK build.
+
+### Receipt 008-13
+- **Timestamp**: 2026-12-08T12:12:00-08:00
+- **Requested**:
+  - Implement complete offline RHVoice-only Android Text-to-Speech integration in Vianboard (`:tts` isolated process, ARM64 + ARMv7 native build, SAF ZIP importer for English + CLB default + optional BDL, Settings UI, System TTS engine integration, Log Keeper diagnostics, CI build pipeline, BLUEPRINT, receipts, and tests).
+- **Exact files touched**:
+  - Native & Build/CI: `app/src/main/jni/rhvoice/` (`CMakeLists.txt`, `jni_rhvoice.cpp`, `THIRD_PARTY_NOTICES.txt`, pinned RHVoice `8a819d0b481bb40c4c62f5293d1997e5918625c9` core/hts_engine/utf8/rapidxml/traced Boost headers & licenses), `app/proguard-rules.pro`, `.github/workflows/build-apk.yml`.
+  - Kotlin & Manifest/UI: `app/src/main/java/helium314/keyboard/latin/App.kt`, `app/src/main/java/helium314/keyboard/tts/` (`TtsPaths.kt`, `TtsPrefsStore.kt`, `TtsDiagnostics.kt`, `TtsPackageManager.kt`, `RhVoiceNativeBridge.kt`, `RhVoiceEngineManager.kt`, `VianboardTtsService.kt`, `TtsActivities.kt`), `app/src/main/java/helium314/keyboard/settings/screens/TextToSpeechScreen.kt`, `app/src/main/java/helium314/keyboard/settings/screens/MainSettingsScreen.kt`, `app/src/main/java/helium314/keyboard/settings/SettingsNavHost.kt`, `app/src/main/java/helium314/keyboard/latin/utils/LogCatcher.kt`, `app/src/main/java/helium314/keyboard/settings/LogKeeperActivity.kt`, `app/src/main/AndroidManifest.xml`, `app/src/main/res/xml/tts_engine.xml`, `app/src/main/res/drawable/ic_settings_tts.xml`, `app/src/main/res/values/strings.xml`.
+  - Tests & Docs: `app/src/test/java/helium314/keyboard/tts/TtsIntegrationTest.kt`, `BLUEPRINT.md`, `receipts/RECEIPTS_008.md`.
+- **What was actually done**:
+  1. Built self-contained pinned RHVoice native C++ module (`8a819d0b481bb40c4c62f5293d1997e5918625c9`, static `c++_static`, no `-DHTS_EMBEDDED`, 16KB page-aligned ELF, zero bundled data) and verified `arm64-v8a` and `armeabi-v7a` `.so` outputs + JNI exports via NDK 25.2; added R8 keep rules and CI native build/verify steps.
+  2. Implemented isolated `android:process=":tts"` `VianboardTtsService` (Direct Boot aware, no `INTERNET` permission), `App.kt` `:tts` short-circuit, exported System TTS activities (`CheckTtsDataActivity`, `GetTtsSampleTextActivity`, `TtsInstallDataActivity`, `TtsSettingsActivity`), lazy `RhVoiceEngineManager` (chunked `SynthesisCallback`, `onStop()` mid-stream abort, idle unload, `onTrimMemory`, non-empty `config/` dir), and strict SAF `.zip` `TtsPackageManager` (ZipSlip/size/format validation, atomic backup/rollback swap, cross-process `FileLock` + `ACTION_UNLOAD_ENGINE`).
+  3. Added Compose M3 `TextToSpeechScreen` reachable from Main Settings and Android System TTS Settings, zero-PII `TtsDiagnostics` integrated into `LogCatcher` & `LogKeeperActivity` (`TTS` subsystem filter), and 10 Robolectric tests in `TtsIntegrationTest`.
+- **How it was verified**:
+  - Local Gradle/Robolectric/NDK/R8/lintVital/applet verification only (offline Robolectric SDK 36 jar via `JAVA_TOOL_OPTIONS`):
+    - **124/124** tests PASSED (`0` failures, `0` errors, `0` skipped) across **20 suites** including all **10/10** tests in `TtsIntegrationTest` (`BackupCryptoTest` [7], `ChevronIncognitoToggleTest` [5], `DesktopShortcutsTest` [6], `InputTest` [6], `KdbxAttachmentTest` [1], `KeySpecParserTest` [2], `KeyboardHintsAndNumberRowTest` [4], `LayoutTest` [1], `LiteDictionaryDropTest` [1], `PrivacyVaultPillTest` [10], `SaveGestureDataTest` [3], `SecurityVaultManagementTest` [6], `SpellCheckerTest` [2], `StabilizationHardeningTest` [11], `StabilizationRegressionTest` [11], `SubtypeTest` [2], `TtsIntegrationTest` [10], `VaultLockoutTest` [7], `VoiceActionsTest` [11], `WhisperWorkerSplitTest` [18]).
+    - Dual-ABI CMake/NDK verification (`libRHVoice_jni.so` for `arm64-v8a` and `armeabi-v7a`), `./gradlew :app:assembleMinifiedDebug :app:lintVitalMinifiedDebug --no-daemon --console=plain`, and `compile_applet` all succeeded.
+  - **Not tested locally**: Live on-device audio playback (`SynthesisCallback` -> `AudioTrack`), physical Android System TTS Engine selection, real RHVoice English+CLB/BDL ZIP archives downloaded externally, and `:tts` runtime RAM/latency on hardware (no emulator/ADB available).
+- **Deviation from requested**: None.
+- **Known issue or follow-up needed**: Test SAF ZIP import with real RHVoice English, CLB, and BDL ZIP packages and verify system TTS audio synthesis on device after GitHub Actions CI APK build.
+
+### Receipt 008-14
+- **Timestamp**: 2026-12-08T13:50:00-08:00
+- **Requested**:
+  - Final RHVoice Compliance Audit before export across all 12 conditions (verifying engine exclusivity, zero `INTERNET`/URLs/bundled data, SAF-only ZIP import, no `-DHTS_EMBEDDED` + valid `config_path`, `SynthesisCallback` playback/cancellation, `:tts` isolation, Voice Input/Whisper invariance, atomic ZIP staging/rollback, zero-PII/URI logging, dual ARM ABIs + CI build, docs/blueprint/receipts sync, and clean export credentials/packages).
+- **Exact files touched**:
+  - `app/src/main/java/helium314/keyboard/tts/TtsDiagnostics.kt`
+  - `app/src/main/java/helium314/keyboard/tts/TtsPackageManager.kt`
+  - `app/src/test/java/helium314/keyboard/tts/TtsIntegrationTest.kt`
+  - `README.md`
+  - `BLUEPRINT.md`
+  - `receipts/RECEIPTS_008.md`
+- **What was actually done**:
+  1. Inspected source, manifest, CMake/JNI, `.github/workflows/build-apk.yml`, `App.kt`, Voice/Whisper services, `.gitignore`, and workspace root against all 12 audit criteria.
+  2. Closed a Condition 9 URI-leak gap on disk: added `URI_SCRUB_REGEX` scrubbing (`content://`, `file://`, `http://`, `https://` -> `<redacted-uri>`) in `TtsDiagnostics.kt` (`write()`, stack traces, and `updateStatus()`), stopped forwarding raw `Throwable` instances to `android.util.Log.e/w`, and updated `TtsPackageManager.kt` (`importPackage`, `importFromStream`, `deletePackage`) to log only exception class names or URI-scrubbed failure messages (`sanitizeFailureReason`).
+  3. Extended `TtsIntegrationTest.kt` (`rhVoiceEngineManager_enforcesNonEmptyConfigStopsCleanlyUnloadsOnTrimAndLogsZeroPii`) to verify `content://...secret_voice.zip` URIs never enter `TtsDiagnostics` or `LogCatcher.getCombinedLogs()`.
+  4. Updated `README.md` with Section 7 (`Offline Text-to-Speech (RHVoice)`) and updated `Diagnostics & Log Keeper` zero-PII scope; synced `BLUEPRINT.md` and `receipts/RECEIPTS_008.md`.
+- **How it was verified**:
+  - Local Gradle/Robolectric/R8/lintVital/applet verification only (offline Robolectric SDK 36 jar via `JAVA_TOOL_OPTIONS`):
+    - **124/124** tests PASSED (`0` failures, `0` errors, `0` skipped) across **20 suites** including **10/10** in `TtsIntegrationTest` (`BackupCryptoTest` [7], `ChevronIncognitoToggleTest` [5], `DesktopShortcutsTest` [6], `InputTest` [6], `KdbxAttachmentTest` [1], `KeySpecParserTest` [2], `KeyboardHintsAndNumberRowTest` [4], `LayoutTest` [1], `LiteDictionaryDropTest` [1], `PrivacyVaultPillTest` [10], `SaveGestureDataTest` [3], `SecurityVaultManagementTest` [6], `SpellCheckerTest` [2], `StabilizationHardeningTest` [11], `StabilizationRegressionTest` [11], `SubtypeTest` [2], `TtsIntegrationTest` [10], `VaultLockoutTest` [7], `VoiceActionsTest` [11], `WhisperWorkerSplitTest` [18]).
+    - `./gradlew :app:assembleMinifiedDebug :app:lintVitalMinifiedDebug --no-daemon --console=plain` and `compile_applet` both succeeded cleanly after all Kotlin/test/doc edits.
+  - **Not tested locally**: GitHub Actions workflow execution, physical-device/emulator `libRHVoice_jni.so` loading, real SAF English/CLB/BDL ZIP imports, live Android System TTS playback, mid-utterance `Stop`, and idle RAM unloading.
+- **Deviation from requested**: None.
+- **Known issue or follow-up needed**:
+  - Condition 11 finding: `MASTER_PLAN.md` does not exist at repo root (only historical notes in `receipts/RECEIPTS_001.md`/`002.md`); not created unprompted.
+  - Condition 12 finding: Gitignored local container files `debug.keystore`, `debug.keystore.base64`, `.env` (0 bytes), and `.build-outputs/app-debug.apk`, plus fallback `"android"`/`"androiddebugkey"` strings in `app/build.gradle.kts` (`lines 34-36`) remain on disk (covered by `.gitignore` for Git push, left untouched per system keystore/signingConfig rules; verify excluded from ZIP archive if exporting via ZIP).

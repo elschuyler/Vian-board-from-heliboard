@@ -15,6 +15,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -119,6 +121,7 @@ enum class SubsystemFilter(val label: String) {
     CORE("Core"),
     VAULT("Vault"),
     VOICE("Voice"),
+    TTS("TTS"),
     SUGGESTIONS("Suggestions")
 }
 
@@ -142,7 +145,7 @@ fun LogKeeperScreen(onBack: () -> Unit) {
     }
 
     var logEntries by remember {
-        mutableStateOf(LogCatcher.getLogs())
+        mutableStateOf(LogCatcher.getCombinedLogs())
     }
     var crashReportText by remember {
         mutableStateOf(LogCatcher.readLastCrashReport())
@@ -178,6 +181,12 @@ fun LogKeeperScreen(onBack: () -> Unit) {
                 entry.tag.contains("Voice", ignoreCase = true) ||
                 entry.message.contains("voice", ignoreCase = true) ||
                 entry.message.contains("whisper", ignoreCase = true)
+            }
+            SubsystemFilter.TTS -> byTime.filter { entry ->
+                entry.tag.contains("Tts", ignoreCase = true) ||
+                entry.tag.contains("RhVoice", ignoreCase = true) ||
+                entry.message.contains("RHVoice", ignoreCase = true) ||
+                entry.message.contains("TTS", ignoreCase = false)
             }
             SubsystemFilter.SUGGESTIONS -> byTime.filter { entry ->
                 entry.tag.equals("Suggest", ignoreCase = true) ||
@@ -364,7 +373,7 @@ fun LogKeeperScreen(onBack: () -> Unit) {
                     selected = selectedTabIndex == 0,
                     onClick = {
                         selectedTabIndex = 0
-                        logEntries = LogCatcher.getLogs()
+                        logEntries = LogCatcher.getCombinedLogs()
                         crashReportText = LogCatcher.readLastCrashReport()
                     },
                     text = {
@@ -378,7 +387,7 @@ fun LogKeeperScreen(onBack: () -> Unit) {
                     selected = selectedTabIndex == 1,
                     onClick = {
                         selectedTabIndex = 1
-                        logEntries = LogCatcher.getLogs()
+                        logEntries = LogCatcher.getCombinedLogs()
                         crashReportText = LogCatcher.readLastCrashReport()
                     },
                     text = {
@@ -407,7 +416,7 @@ fun LogKeeperScreen(onBack: () -> Unit) {
                         modifier = Modifier
                             .clickable {
                                 selectedTimeFilter = filter
-                                logEntries = LogCatcher.getLogs()
+                                logEntries = LogCatcher.getCombinedLogs()
                                 crashReportText = LogCatcher.readLastCrashReport()
                             }
                     ) {
@@ -422,10 +431,11 @@ fun LogKeeperScreen(onBack: () -> Unit) {
                 }
             }
 
-            // Subsystem Pills Filter (Option B: All, Core, Vault, Voice, Suggestions)
+            // Subsystem Pills Filter (All, Core, Vault, Voice, TTS, Suggestions)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -441,7 +451,7 @@ fun LogKeeperScreen(onBack: () -> Unit) {
                                 selectedSubsystemFilter = filter
                                 // When Suggestions pill is explicitly active, enable suggestions capture; otherwise keep off (0% overhead)
                                 LogCatcher.isSuggestionsLoggingEnabled = (filter == SubsystemFilter.SUGGESTIONS)
-                                logEntries = LogCatcher.getLogs()
+                                logEntries = LogCatcher.getCombinedLogs()
                                 crashReportText = LogCatcher.readLastCrashReport()
                             }
                     ) {
@@ -566,7 +576,7 @@ fun LogListContent(
             }
 
             items(
-                items = entries.reversed(),
+                items = entries.reversed().distinctBy { "${it.timestamp}_${it.level}_${it.tag}_${it.message.hashCode()}" },
                 key = { entry -> "${entry.timestamp}_${entry.level}_${entry.tag}_${entry.message.hashCode()}" }
             ) { entry ->
                 LogCardItem(
