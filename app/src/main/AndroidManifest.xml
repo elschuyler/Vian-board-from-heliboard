@@ -214,6 +214,70 @@ GPL-3.0-only
             android:process=":voice"
             android:exported="false"
             android:stopWithTask="false" />
+        <!-- Isolated RHVoice Text-to-Speech Service in dedicated :tts process -->
+        <service
+            android:name="helium314.keyboard.tts.VianboardTtsService"
+            android:label="@string/tts_engine_name"
+            android:process=":tts"
+            android:directBootAware="true"
+            android:exported="true">
+            <intent-filter>
+                <action
+                    android:name="android.intent.action.TTS_SERVICE" />
+                <category
+                    android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data
+                android:name="android.speech.tts"
+                android:resource="@xml/tts_engine" />
+        </service>
+
+        <activity
+            android:name="helium314.keyboard.tts.CheckTtsDataActivity"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:excludeFromRecents="true"
+            android:exported="true">
+            <intent-filter>
+                <action
+                    android:name="android.speech.tts.engine.CHECK_TTS_DATA" />
+                <category
+                    android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name="helium314.keyboard.tts.GetTtsSampleTextActivity"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:excludeFromRecents="true"
+            android:exported="true">
+            <intent-filter>
+                <action
+                    android:name="android.speech.tts.engine.GET_SAMPLE_TEXT" />
+                <category
+                    android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name="helium314.keyboard.tts.TtsInstallDataActivity"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:excludeFromRecents="true"
+            android:exported="true">
+            <intent-filter>
+                <action
+                    android:name="android.speech.tts.engine.INSTALL_TTS_DATA" />
+                <category
+                    android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name="helium314.keyboard.tts.TtsSettingsActivity"
+            android:theme="@style/platformActivityTheme"
+            android:label="@string/tts_title"
+            android:excludeFromRecents="true"
+            android:autoRemoveFromRecents="true"
+            android:exported="true" />
     </application>
 
     <queries>
@@ -222,6 +286,10 @@ GPL-3.0-only
                 android:name="android.intent.action.MAIN" />
             <category
                 android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action
+                android:name="android.intent.action.TTS_SERVICE" />
         </intent>
     </queries>
 </manifest>

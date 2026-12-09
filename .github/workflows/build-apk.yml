@@ -90,10 +90,47 @@ jobs:
           echo "Verifying compiled native libraries in jniLibs:"
           find app/src/main/jniLibs -name "*.so" || echo "No .so found"
 
+      - name: Build and Verify Native RHVoice TTS Library (arm64-v8a & armeabi-v7a)
+        run: |
+          NDK_DIR="$ANDROID_HOME/ndk/25.2.9519653"
+          CMAKE_BIN="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          NINJA_BIN="$ANDROID_HOME/cmake/3.22.1/bin/ninja"
+          if [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-$(find $ANDROID_HOME/ndk -maxdepth 1 -mindepth 1 2>/dev/null | grep '25\.' | sort -V | tail -n 1)}}"
+          fi
+          if [ ! -x "$CMAKE_BIN" ]; then
+            CMAKE_BIN="$(command -v cmake)"
+          fi
+          STRIP_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          for ABI in armeabi-v7a arm64-v8a; do
+            TARGET_SO="$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI/libRHVoice_jni.so"
+            mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI"
+            CMAKE_GEN_ARGS=""
+            if [ -x "$NINJA_BIN" ]; then
+              CMAKE_GEN_ARGS="-G Ninja -DCMAKE_MAKE_PROGRAM=$NINJA_BIN"
+            fi
+            $CMAKE_BIN -B /tmp/build-rhvoice-$ABI \
+              -S app/src/main/jni/rhvoice \
+              $CMAKE_GEN_ARGS \
+              -DCMAKE_TOOLCHAIN_FILE=$NDK_DIR/build/cmake/android.toolchain.cmake \
+              -DANDROID_ABI=$ABI \
+              -DANDROID_PLATFORM=android-24 \
+              -DANDROID_STL=c++_static \
+              -DCMAKE_BUILD_TYPE=Release
+            $CMAKE_BIN --build /tmp/build-rhvoice-$ABI --config Release -- -j$(nproc)
+            if [ -x "$STRIP_BIN" ]; then
+              "$STRIP_BIN" --strip-unneeded /tmp/build-rhvoice-$ABI/libRHVoice_jni.so
+            fi
+            cp /tmp/build-rhvoice-$ABI/libRHVoice_jni.so "$TARGET_SO"
+            test -s "$TARGET_SO"
+            echo "Built and verified libRHVoice_jni.so for $ABI"
+          done
+
       - name: Clean Asset Space (Lean APK - User imports models post-install)
         run: |
           rm -rf app/src/main/assets/voice_models
-          echo "Verified: No bundled model in assets (pure post-install user import pipeline)"
+          rm -rf app/src/main/assets/rhvoice_tts
+          echo "Verified: No bundled model or TTS voice archives in assets (pure post-install user import pipeline)"
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug --stacktrace

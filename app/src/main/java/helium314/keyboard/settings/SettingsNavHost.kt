@@ -51,6 +51,7 @@ import helium314.keyboard.settings.screens.KdbxEntriesScreen
 import helium314.keyboard.settings.screens.KdbxEntryEditorScreen
 import helium314.keyboard.settings.screens.SubtypeScreen
 import helium314.keyboard.settings.screens.TextCorrectionScreen
+import helium314.keyboard.settings.screens.TextToSpeechScreen
 import helium314.keyboard.settings.screens.ToolbarScreen
 import helium314.keyboard.settings.screens.VoiceAdvancedSettingsScreen
 import helium314.keyboard.settings.screens.VoiceInputScreen
@@ -118,9 +119,13 @@ fun SettingsNavHost(
                 onClickWordEngine = { navController.navigate(SettingsDestination.WordEngine) },
                 onClickSecurity = { navController.navigate(SettingsDestination.Security) },
                 onClickVoiceInput = { navController.navigate(SettingsDestination.VoiceInput) },
+                onClickTextToSpeech = { navController.navigate(SettingsDestination.TextToSpeech) },
                 onClickAdvanced = { navController.navigate(SettingsDestination.Advanced) },
                 onClickBack = ::goBack,
             )
+        }
+        composable(SettingsDestination.TextToSpeech) {
+            TextToSpeechScreen(onClickBack = ::goBack)
         }
         composable(SettingsDestination.VoiceInput) {
             VoiceInputScreen(
@@ -294,6 +299,7 @@ object SettingsDestination {
     const val WordEngine = "word_engine"
     const val VoiceInput = "voice_input"
     const val VoiceAdvanced = "voice_advanced"
+    const val TextToSpeech = "text_to_speech"
     const val BackupRestore = "backup_restore"
     const val Preferences = "preferences"
     const val Toolbar = "toolbar"
